@@ -177,6 +177,10 @@ async fn main() -> anyhow::Result<()> {
                         "✓ Refreshed managed service for port {}",
                         current_config.port
                     ),
+                    service::ServiceAction::Restarted => tracing::info!(
+                        "✓ Restarted managed service for port {} to pick up the current binary/config",
+                        current_config.port
+                    ),
                     service::ServiceAction::AlreadyActive | service::ServiceAction::Started => {}
                 }
                 let url = format!("http://localhost:{}", current_config.port);
@@ -318,6 +322,10 @@ async fn main() -> anyhow::Result<()> {
                         service::ServiceAction::Rewritten => {
                             tracing::info!("✓ Refreshed managed service for port {}", config.port)
                         }
+                        service::ServiceAction::Restarted => tracing::info!(
+                            "✓ Restarted managed service on port {} to pick up the current binary/config",
+                            config.port
+                        ),
                         service::ServiceAction::AlreadyActive => tracing::info!(
                             "✓ Managed service already running on port {}",
                             config.port

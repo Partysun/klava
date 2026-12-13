@@ -22,7 +22,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use klava::config::Config;
 
@@ -165,6 +165,82 @@ fn is_active(port: u16) -> bool {
     }
 }
 
+/// PID of the running systemd unit; `None` when it is stopped.
+fn systemd_pid(port: u16) -> Option<u32> {
+    let name = unit_name(port);
+    let out = run_systemctl(&["show", "-p", "MainPID", "--value", &name]).ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// Parse `ps -o etime=` output: `MM:SS`, `HH:MM:SS` or `DD-HH:MM:SS`.
+fn parse_elapsed(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.trim().parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let parts: Vec<&str> = clock.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (
+            0,
+            minutes.parse::<u64>().ok()?,
+            seconds.parse::<u64>().ok()?,
+        ),
+        [hours, minutes, seconds] => (
+            hours.parse::<u64>().ok()?,
+            minutes.parse::<u64>().ok()?,
+            seconds.parse::<u64>().ok()?,
+        ),
+        _ => return None,
+    };
+    Some(Duration::from_secs(
+        days * 86_400 + hours * 3_600 + minutes * 60 + seconds,
+    ))
+}
+
+/// Start time of a process, derived from its elapsed time.
+fn process_start_time(pid: u32) -> Option<SystemTime> {
+    let out = Command::new("ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let elapsed = parse_elapsed(&String::from_utf8_lossy(&out.stdout))?;
+    SystemTime::now().checked_sub(elapsed)
+}
+
+/// Whether the running proxy started before the current binary or config was
+/// written.
+///
+/// A proxy keeps the model table it loaded at startup, so an upgrade or a
+/// config edit must restart it. Otherwise a request for a newly added model
+/// falls back to the old default entry — often a logged-out Klava one — and
+/// fails with a misleading authentication error.
+fn managed_process_is_stale(pid: u32, exe: &Path) -> bool {
+    let Some(started) = process_start_time(pid) else {
+        return false;
+    };
+    let config = Config::get_path();
+    written_after(started, &[exe, config.as_path()])
+}
+
+/// Whether any of `paths` was written after the process started.
+///
+/// `ps` reports whole seconds; the tolerance also covers a file written during
+/// startup, before the process is visible.
+fn written_after(started: SystemTime, paths: &[&Path]) -> bool {
+    const TOLERANCE: Duration = Duration::from_secs(2);
+    paths.iter().any(|path| {
+        fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified > started + TOLERANCE)
+    })
+}
+
 /// Stop a legacy klava daemon (PID file from the old `--daemon` path) if the
 /// process is alive, so the managed service can take over the port.
 fn stop_legacy_daemon() {
@@ -224,6 +300,9 @@ pub enum ServiceAction {
     Installed,
     /// Unit existed but was stale; rewritten and restarted.
     Rewritten,
+    /// Unit was current, but the running proxy predated the current binary or
+    /// config; restarted so it serves what is on disk.
+    Restarted,
     /// Unit already active and current.
     AlreadyActive,
     /// Unit was current but not running; started.
@@ -276,11 +355,17 @@ async fn ensure_systemd_service(config: &Config) -> Result<ServiceAction> {
     );
     let path = unit_path(port);
     let name = unit_name(port);
+    let active = is_active(port);
 
-    if is_active(port)
+    if active
         && path.exists()
         && fs::read_to_string(&path).ok().as_deref() == Some(expected.as_str())
     {
+        if systemd_pid(port).is_some_and(|pid| managed_process_is_stale(pid, &exe)) {
+            tracing::info!("Restarting {} to pick up the current binary/config", name);
+            restart_systemd(port).await?;
+            return Ok(ServiceAction::Restarted);
+        }
         return Ok(ServiceAction::AlreadyActive);
     }
 
@@ -291,7 +376,7 @@ async fn ensure_systemd_service(config: &Config) -> Result<ServiceAction> {
     // Occupy the port before rewriting: a stale unit may point at an old
     // binary that still runs.
     if needs_write {
-        if !is_active(port) {
+        if !active {
             stop_legacy_daemon();
             if port_in_use(port) {
                 return Err(anyhow!(
@@ -321,7 +406,15 @@ async fn ensure_systemd_service(config: &Config) -> Result<ServiceAction> {
     // Auto-start at login (idempotent; harmless when already enabled).
     let _ = run_systemctl(&["enable", &name]);
 
-    let start = run_systemctl(&["start", &name])?;
+    // `start` is a no-op on an active unit, so a rewritten unit (new flags,
+    // env or binary path) would keep running the old command line. Restart
+    // when the unit changed under a live service.
+    let verb = if active && needs_write {
+        "restart"
+    } else {
+        "start"
+    };
+    let start = run_systemctl(&[verb, &name])?;
     if !start.status.success() {
         let stderr = String::from_utf8_lossy(&start.stderr).trim().to_string();
         return Err(anyhow!(
@@ -701,16 +794,24 @@ fn launchd_is_loaded(label: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// PID of a loaded LaunchAgent, when it is currently running.
+fn launchd_pid(label: &str) -> Option<u32> {
+    let out = launchctl_run(&["list"]).ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[2] == label {
+                parts[0].parse().ok()
+            } else {
+                None
+            }
+        })
+}
+
 /// Whether a loaded LaunchAgent is currently running (PID column != "-").
 fn launchd_is_running(label: &str) -> bool {
-    launchctl_run(&["list"])
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                parts.len() >= 3 && parts[2] == label && parts[0] != "-"
-            })
-        })
-        .unwrap_or(false)
+    launchd_pid(label).is_some()
 }
 
 /// Load a LaunchAgent and mark it enabled (survives logout/login).
@@ -769,6 +870,11 @@ async fn ensure_launchd_service(config: &Config) -> Result<ServiceAction> {
         && fs::read_to_string(&path).ok().as_deref() == Some(expected.as_str())
         && launchd_is_running(&label)
     {
+        if launchd_pid(&label).is_some_and(|pid| managed_process_is_stale(pid, &exe)) {
+            tracing::info!("Restarting {} to pick up the current binary/config", label);
+            restart_launchd(port).await?;
+            return Ok(ServiceAction::Restarted);
+        }
         return Ok(ServiceAction::AlreadyActive);
     }
 
@@ -1034,5 +1140,61 @@ mod tests {
             entries,
             vec![("KLAVA_TEST_AUTH_KEY_A".to_string(), "set-value".to_string())]
         );
+    }
+
+    #[test]
+    fn etime_parser_handles_each_shape() {
+        assert_eq!(parse_elapsed("07"), None);
+        assert_eq!(
+            parse_elapsed("05:07"),
+            Some(Duration::from_secs(5 * 60 + 7))
+        );
+        assert_eq!(
+            parse_elapsed("01:02:03"),
+            Some(Duration::from_secs(3600 + 2 * 60 + 3))
+        );
+        assert_eq!(
+            parse_elapsed("05-19:38:39"),
+            Some(Duration::from_secs(5 * 86_400 + 19 * 3_600 + 38 * 60 + 39))
+        );
+        assert_eq!(
+            parse_elapsed(" 01:02:03 \n"),
+            Some(Duration::from_secs(3723))
+        );
+    }
+
+    #[test]
+    fn etime_parser_rejects_garbage() {
+        assert_eq!(parse_elapsed(""), None);
+        assert_eq!(parse_elapsed("-"), None);
+        assert_eq!(parse_elapsed("aa:bb"), None);
+        assert_eq!(parse_elapsed("1:2:3:4"), None);
+    }
+
+    #[test]
+    fn a_file_newer_than_the_process_start_makes_it_stale() {
+        let path = std::env::temp_dir().join(format!(
+            "klava-stale-check-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, "x").unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Process started before the file: stale.
+        assert!(written_after(
+            modified - Duration::from_secs(10),
+            &[path.as_path()]
+        ));
+        // Process started after the file: current.
+        assert!(!written_after(
+            modified + Duration::from_secs(10),
+            &[path.as_path()]
+        ));
+
+        let _ = fs::remove_file(path);
     }
 }

@@ -117,9 +117,11 @@ background service whenever a supported service manager is available:
 In both cases the unit/plist is created on first use and kept up to date
 (binary path, port, env keys), the service is started idempotently and
 health-checked via `/health`, and each port is its own instance — so several
-proxies can run side by side. Since the service takes over the port, agents
-started later just reuse it — no per-session proxy spawn, no
-"proxy is dead" surprises.
+proxies can run side by side. A running instance is restarted when its
+unit/plist changes, or when the binary or config file on disk is newer than
+the proxy process, so an upgrade or a config edit never leaves it serving a
+stale model table. Since the service takes over the port, agents started later
+just reuse it — no per-session proxy spawn, no "proxy is dead" surprises.
 
 ```bash
 klava status                                   # list managed instances
