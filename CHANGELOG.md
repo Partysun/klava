@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.9] - 2026-12-13
+
+### Fixed
+
+- **Non-klava traffic no longer depends on Klava login or availability.**
+  Startup validated every `[[models]]` entry, so any leftover `type = "klava"`
+  entry forced a device login — a logged-out session or an unavailable Klava API
+  (including 503) aborted `klava up` / `klava launch` before the proxy started.
+  Readiness now checks only the completion/reasoning defaults (plus the search
+  model when web search is actually on).
+- **Pool routing skips entries that cannot be used locally.** A logged-out
+  Klava entry, a Qwen entry without a saved session, or an OpenAI-compatible
+  entry whose `api_key_name` variable is unset is bypassed when another member
+  of the same model-name pool is usable. With `routing = "first"`, that means
+  the first *usable* entry.
+- **An explicitly configured, logged-out Klava search model no longer blocks
+  startup.** Web search is optional and fail-open: it stays off until a Klava
+  session exists, and a search-backend failure is reported inside the tool
+  result instead of failing the client request.
+
 ## [0.3.8] - 2026-11-24
 
 ### Added
