@@ -544,9 +544,9 @@ impl Config {
         Routing::parse(&self.routing).unwrap_or_default()
     }
 
-    /// Pick one entry from the pool named `name` according to `routing`.
-    pub fn pick(&self, name: &str) -> Option<&Model> {
-        let pool = self.pool(name);
+    /// Apply the routing strategy to one pool. `first` always takes the first
+    /// entry; the other strategies spread across the whole pool.
+    fn pick_from<'a>(&self, pool: &[&'a Model]) -> Option<&'a Model> {
         match pool.len() {
             0 => None,
             1 => Some(pool[0]),
@@ -565,19 +565,108 @@ impl Config {
         }
     }
 
+    /// Pick one entry from the pool named `name` according to `routing`.
+    pub fn pick(&self, name: &str) -> Option<&Model> {
+        self.pick_from(&self.pool(name))
+    }
+
+    /// Pick an entry that can be used without a network round trip.
+    ///
+    /// A model name may be shared by several endpoints (a pool). When one of
+    /// them is missing local credentials (a logged-out Klava entry, a Qwen
+    /// session, an unset API-key env var), routing skips it instead of sending
+    /// the request into a guaranteed auth failure. If *no* member is usable,
+    /// the normal pick is returned so the request fails with that provider's
+    /// own, specific error rather than a generic "no model" one.
+    pub fn pick_usable(&self, name: &str) -> Option<&Model> {
+        let pool = self.pool(name);
+        let usable: Vec<&Model> = pool.iter().copied().filter(|m| m.is_usable()).collect();
+        if usable.is_empty() {
+            self.pick_from(&pool)
+        } else {
+            self.pick_from(&usable)
+        }
+    }
+
+    /// The entries `pick` may select for `name`: with `routing = "first"` the
+    /// later members of a pool are unreachable — except that an unusable first
+    /// member is skipped, exactly like [`Self::pick_usable`] does.
+    pub fn routable_pool(&self, name: &str) -> Vec<&Model> {
+        let pool = self.pool(name);
+        if pool.len() > 1 && self.routing_strategy() == Routing::First {
+            let usable: Vec<&Model> = pool.iter().copied().filter(|m| m.is_usable()).collect();
+            if let Some(first) = usable.first() {
+                return vec![*first];
+            }
+            pool.into_iter().take(1).collect()
+        } else {
+            pool
+        }
+    }
+
+    /// Entries that provider readiness must check before the proxy starts.
+    ///
+    /// Only providers that may actually serve this run are included: the
+    /// completion and reasoning defaults, plus the search model when web
+    /// search is actually available (which already implies a usable Klava
+    /// session). Entries that cannot be used locally (for example a
+    /// logged-out `type = "klava"` entry) are skipped when another pool member
+    /// is usable, because routing will not pick them. If a whole pool is
+    /// unusable, one entry is still returned so the login flow can repair it.
+    ///
+    /// Unused `[[models]]` entries are deliberately absent: a custom
+    /// OpenAI-compatible setup must keep working with Klava logged out or
+    /// with the Klava API down. Web search is optional and fail-open, so a
+    /// logged-out search entry never blocks startup either.
+    pub fn startup_entries(&self) -> Vec<&Model> {
+        let mut names: Vec<String> = Vec::new();
+        for name in [
+            self.resolve_completion_model(),
+            self.resolve_reasoning_model(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if self.websearch_available()
+            && let Some(name) = self.resolve_search_model()
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+
+        let mut entries = Vec::new();
+        for name in names {
+            let pool = self.routable_pool(&name);
+            let usable: Vec<&Model> = pool.iter().copied().filter(|m| m.is_usable()).collect();
+            if usable.is_empty() {
+                entries.extend(pool.first().copied());
+            } else {
+                entries.extend(usable);
+            }
+        }
+        entries
+    }
+
     /// Model used for ordinary requests.
     pub fn default_completion(&self) -> Option<&Model> {
         self.completion_model
             .as_deref()
-            .and_then(|name| self.pick(name))
-            .or_else(|| self.models.first())
+            .and_then(|name| self.pick_usable(name))
+            .or_else(|| {
+                let first = self.models.first()?;
+                self.pick_usable(&first.name)
+            })
     }
 
     /// Model used for reasoning requests; falls back to the completion one.
     pub fn default_reasoning(&self) -> Option<&Model> {
         self.reasoning_model
             .as_deref()
-            .and_then(|name| self.pick(name))
+            .and_then(|name| self.pick_usable(name))
             .or_else(|| self.default_completion())
     }
 
@@ -594,7 +683,7 @@ impl Config {
     pub fn resolve_request_model(&self, requested: &str, is_reasoning: bool) -> Option<&Model> {
         let requested = strip_context_suffix(requested.trim());
         if !requested.is_empty()
-            && let Some(model) = self.pick(requested)
+            && let Some(model) = self.pick_usable(requested)
         {
             return Some(model);
         }
@@ -608,7 +697,7 @@ impl Config {
     /// The model behind `name` (pool routing applies). Used by nested calls
     /// and extensions that name a model.
     pub fn resolve_model(&self, name: &str) -> Option<&Model> {
-        self.pick(strip_context_suffix(name.trim()))
+        self.pick_usable(strip_context_suffix(name.trim()))
     }
 
     /// Distinct model names, in declaration order — what harnesses see.
@@ -1265,6 +1354,188 @@ base_url = "https://openrouter.ai/api"
     #[cfg(feature = "klava")]
     fn openai_entry(name: &str) -> Model {
         model(name, "https://test.example.com")
+    }
+
+    /// Point the saved-login check at a nonexistent file and clear the env key,
+    /// so Klava looks logged out in a test.
+    #[cfg(feature = "klava")]
+    fn simulate_logged_out_klava() -> std::path::PathBuf {
+        let missing = std::env::temp_dir().join(format!("klava-noauth-{}", std::process::id()));
+        unsafe {
+            std::env::set_var("KLAVA_AUTH_FILE", &missing);
+            std::env::remove_var("KLAVA_API_KEY");
+        }
+        missing
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn startup_entries_skip_unused_provider_entries() {
+        let _guard = AUTH_FILE_TEST_LOCK.lock().unwrap();
+        let missing = simulate_logged_out_klava();
+
+        // A custom OpenAI-compatible model is active; the leftover Klava entry
+        // is not referenced by any default. It must not force a login.
+        let config = Config {
+            completion_model: Some("custom".to_string()),
+            reasoning_model: Some("custom".to_string()),
+            enable_websearch: false,
+            models: vec![openai_entry("custom"), klava_entry("klava-model")],
+            ..Config::default()
+        };
+        let names: Vec<&str> = config
+            .startup_entries()
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names, ["custom"]);
+
+        unsafe {
+            std::env::remove_var("KLAVA_AUTH_FILE");
+        }
+        let _ = std::fs::remove_file(missing);
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn startup_entries_skip_a_logged_out_pool_member_when_another_is_usable() {
+        let _guard = AUTH_FILE_TEST_LOCK.lock().unwrap();
+        let missing = simulate_logged_out_klava();
+
+        // Same model name on Klava and a custom endpoint. Klava is logged out,
+        // so routing must pick the custom entry and startup must not prompt.
+        let config = Config {
+            completion_model: Some("model".to_string()),
+            routing: "shuffle".to_string(),
+            enable_websearch: false,
+            models: vec![openai_entry("model"), klava_entry("model")],
+            ..Config::default()
+        };
+        let entries = config.startup_entries();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_klava());
+        assert!(!config.pick_usable("model").unwrap().is_klava());
+        assert!(!config.default_completion().unwrap().is_klava());
+
+        unsafe {
+            std::env::remove_var("KLAVA_AUTH_FILE");
+        }
+        let _ = std::fs::remove_file(missing);
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn startup_entries_keep_the_only_pool_member_so_login_can_run() {
+        let _guard = AUTH_FILE_TEST_LOCK.lock().unwrap();
+        let missing = simulate_logged_out_klava();
+
+        let config = Config {
+            completion_model: Some("klava".to_string()),
+            enable_websearch: false,
+            models: vec![klava_entry("klava")],
+            ..Config::default()
+        };
+        let entries = config.startup_entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_klava());
+
+        unsafe {
+            std::env::remove_var("KLAVA_AUTH_FILE");
+        }
+        let _ = std::fs::remove_file(missing);
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn first_routing_ignores_later_pool_members() {
+        let config = Config {
+            completion_model: Some("model".to_string()),
+            routing: "first".to_string(),
+            enable_websearch: false,
+            models: vec![openai_entry("model"), klava_entry("model")],
+            ..Config::default()
+        };
+        let entries = config.startup_entries();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_klava());
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn first_routing_skips_an_unusable_first_member() {
+        let _guard = AUTH_FILE_TEST_LOCK.lock().unwrap();
+        let missing = simulate_logged_out_klava();
+
+        // Declaration order puts the logged-out Klava entry first, but routing
+        // still picks the usable custom entry, so startup must not prompt.
+        let config = Config {
+            completion_model: Some("model".to_string()),
+            routing: "first".to_string(),
+            enable_websearch: false,
+            models: vec![klava_entry("model"), openai_entry("model")],
+            ..Config::default()
+        };
+        let entries = config.startup_entries();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_klava());
+
+        unsafe {
+            std::env::remove_var("KLAVA_AUTH_FILE");
+        }
+        let _ = std::fs::remove_file(missing);
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn startup_entries_include_the_explicit_search_model() {
+        let config = Config {
+            completion_model: Some("custom".to_string()),
+            search_model: Some("search".to_string()),
+            enable_websearch: true,
+            models: vec![
+                openai_entry("custom"),
+                Model {
+                    api_key: Some("sk-test".to_string()),
+                    ..klava_entry("search")
+                },
+            ],
+            ..Config::default()
+        };
+        let names: Vec<&str> = config
+            .startup_entries()
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names, ["custom", "search"]);
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn startup_entries_skip_a_logged_out_search_model() {
+        let _guard = AUTH_FILE_TEST_LOCK.lock().unwrap();
+        let missing = simulate_logged_out_klava();
+
+        // Web search explicitly names a Klava entry, but there is no session:
+        // search is off, so startup must not force a login for it.
+        let config = Config {
+            completion_model: Some("custom".to_string()),
+            search_model: Some("search".to_string()),
+            enable_websearch: true,
+            models: vec![openai_entry("custom"), klava_entry("search")],
+            ..Config::default()
+        };
+        let names: Vec<&str> = config
+            .startup_entries()
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names, ["custom"]);
+        assert!(!config.websearch_available());
+
+        unsafe {
+            std::env::remove_var("KLAVA_AUTH_FILE");
+        }
+        let _ = std::fs::remove_file(missing);
     }
 
     #[cfg(feature = "klava")]

@@ -155,6 +155,33 @@ impl Model {
         }
     }
 
+    /// Whether this entry can be used without a network round trip.
+    ///
+    /// This is a local, fail-fast check: an OAuth-backed provider needs a
+    /// saved session, and an OpenAI-compatible endpoint named by an env var
+    /// needs that variable set. An inline key, or no key at all (a local
+    /// server), counts as usable. An unusable entry is never picked when the
+    /// same model name has a usable alternative (see `Config::pick_usable`),
+    /// so a logged-out Klava entry cannot break traffic routed to another
+    /// provider.
+    pub fn is_usable(&self) -> bool {
+        match self.provider_type {
+            ProviderType::OpenAICompatible => match &self.api_key_name {
+                // A named variable is a promise that it exists, but an inline
+                // key on the same entry still wins and makes it usable.
+                Some(name) => {
+                    self.api_key.as_ref().is_some_and(|k| !k.is_empty())
+                        || std::env::var(name).is_ok_and(|k| !k.is_empty())
+                }
+                None => true,
+            },
+            #[cfg(feature = "qwen-code")]
+            ProviderType::QwenCode => crate::qwen_auth::QwenAuth::new().is_authenticated(),
+            #[cfg(feature = "klava")]
+            ProviderType::Klava => self.has_klava_auth(),
+        }
+    }
+
     /// Whether klava is usable right now: an explicit key (config `api_key`,
     /// or the `api_key_name` env var such as `KLAVA_API_KEY`) or a saved
     /// `klava login` session.

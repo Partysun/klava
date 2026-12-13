@@ -95,6 +95,15 @@ used with `routing`:
 | `"round_robin"`    | cycles through the pool in declaration order                       |
 | `"first"`          | always the first entry (declaration order = failover priority)     |
 
+Entries that cannot be used without a network round trip are skipped when
+another member of the pool is usable: a `type = "klava"` entry while logged
+out, a Qwen entry without a saved session, or an OpenAI-compatible entry whose
+`api_key_name` variable is unset. With `"first"`, that means the first *usable*
+entry. Startup readiness checks only the completion/reasoning defaults (plus
+the search model when web search is actually on), so a custom OpenAI-compatible
+setup keeps working — and starts without a login prompt — while Klava is logged
+out or its API is unavailable.
+
 #### Managed background service (Linux/systemd, macOS/launchd)
 
 `klava launch` (and `klava up --daemon`) manage the proxy as a per-port

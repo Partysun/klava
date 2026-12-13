@@ -475,9 +475,11 @@ async fn handle_qwen_authentication() -> anyhow::Result<()> {
 
 /// Check that the configured models are ready, authenticating when needed.
 ///
-/// Every entry is validated; the login flows run once per credential kind
-/// (klava device flow, qwen OAuth) and never for a model that carries its own
-/// key.
+/// Only providers that may actually serve this run are checked (the active
+/// defaults and the search model — see [`config::Config::startup_entries`]).
+/// An unused `type = "klava"` entry must not force a login — or fail the
+/// startup when the Klava API is down — for traffic that routes to another,
+/// OpenAI-compatible provider.
 async fn ensure_provider_ready(config: &config::Config) -> anyhow::Result<()> {
     config.validate_complete()?;
 
@@ -486,7 +488,7 @@ async fn ensure_provider_ready(config: &config::Config) -> anyhow::Result<()> {
     #[cfg(feature = "klava")]
     let mut klava_checked = false;
 
-    for model in &config.models {
+    for model in config.startup_entries() {
         match model.provider_type {
             #[cfg(feature = "qwen-code")]
             klava::providers::Type::QwenCode => {

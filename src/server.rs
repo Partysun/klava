@@ -78,7 +78,7 @@ async fn list_models(Extension(config): Extension<Arc<Config>>) -> axum::Json<se
                 "object": "model",
                 "created": 0,
                 "owned_by": config
-                    .pick(&name)
+                    .pick_usable(&name)
                     .map(|m| m.description().to_string())
                     .unwrap_or_else(|| "klava".to_string()),
             })
@@ -197,7 +197,7 @@ pub async fn run_server(
 
     // Log the routable models, one line each.
     for name in config.model_names() {
-        let Some(model) = config.pick(&name) else {
+        let Some(model) = config.pick_usable(&name) else {
             continue;
         };
         let pool = config.pool(&name).len();
