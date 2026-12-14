@@ -122,6 +122,22 @@ available. Without a gateway it can run directly:
 with no gateway required. A direct search is billed by the provider that
 serves it, exactly like a normal chat request.
 
+A no-gateway CommandCode setup:
+
+```toml
+completion_model = "cmd/deepseek"
+reasoning_model = "cmd/deepseek"
+enable_websearch = true
+search_backend = "commandcode"   # or "auto"
+
+[[models]]
+name = "cmd/deepseek"
+model = "deepseek/deepseek-v4.1-flash"
+type = "openai-compatible"
+base_url = "https://api.commandcode.ai/provider"
+api_key_name = "CMD_API_KEY"
+```
+
 #### Managed background service (Linux/systemd, macOS/launchd)
 
 `klava launch` (and `klava up --daemon`) manage the proxy as a per-port
