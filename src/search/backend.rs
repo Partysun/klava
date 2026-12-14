@@ -21,6 +21,17 @@ pub enum Backend {
     Yandex,
 }
 
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gateway => "gateway",
+            Self::OpenRouter => "openrouter",
+            Self::CommandCode => "commandcode",
+            Self::Yandex => "yandex",
+        }
+    }
+}
+
 /// The user's `search_backend` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {

@@ -388,7 +388,7 @@ pub async fn execute_outcome(
     query: &str,
     settings: &SearchSettings,
 ) -> Result<wire::SearchOutcome> {
-    let backend = backend::resolve(config, settings.engine).ok_or_else(|| {
+    let first = backend::resolve(config, settings.engine).ok_or_else(|| {
         Error::Internal(
             "Web search is not configured. Set up a Klava search model, an OpenRouter or \
              CommandCode search model, or Yandex Search credentials."
@@ -397,15 +397,66 @@ pub async fn execute_outcome(
     })?;
     tracing::debug!(
         "web search backend: {} (engine {})",
-        match backend {
-            backend::Backend::Gateway => "gateway",
-            backend::Backend::OpenRouter => "openrouter",
-            backend::Backend::CommandCode => "commandcode",
-            backend::Backend::Yandex => "yandex",
-        },
+        first.name(),
         settings.engine.as_str()
     );
 
+    let result = run_backend(client, config, first, query, settings).await;
+    if result.is_ok() || backend::Setting::parse(&config.search_backend) != backend::Setting::Auto {
+        return result;
+    }
+
+    // `auto` treats the selected transport as a preference: if it fails, try
+    // the other local transports before giving up. This is what keeps search
+    // working when CommandCode's web-search route is temporarily down.
+    let first_error = result.err().unwrap();
+    tracing::warn!(
+        "web search: {} failed ({first_error}); trying another backend",
+        first.name()
+    );
+    for candidate in [
+        backend::Backend::CommandCode,
+        backend::Backend::OpenRouter,
+        backend::Backend::Yandex,
+    ] {
+        if candidate == first || !backend_available(config, candidate) {
+            continue;
+        }
+        match run_backend(client, config, candidate, query, settings).await {
+            Ok(outcome) => {
+                tracing::info!(
+                    "web search: {} succeeded after {} failed",
+                    candidate.name(),
+                    first.name()
+                );
+                return Ok(outcome);
+            }
+            Err(e) => tracing::warn!("web search: {} also failed: {e}", candidate.name()),
+        }
+    }
+    Err(first_error)
+}
+
+/// Whether a direct/fallback transport is configured.
+fn backend_available(config: &Config, backend: backend::Backend) -> bool {
+    match backend {
+        backend::Backend::Gateway => config.gateway_entry().is_some(),
+        backend::Backend::OpenRouter => config.openrouter_entry().is_some(),
+        backend::Backend::CommandCode => config.commandcode_search_config().is_some(),
+        backend::Backend::Yandex => {
+            config.yandex_search_config().is_some() && config.native_search_entry().is_some()
+        }
+    }
+}
+
+/// Execute one already-selected transport.
+async fn run_backend(
+    client: &Client,
+    config: &Config,
+    backend: backend::Backend,
+    query: &str,
+    settings: &SearchSettings,
+) -> Result<wire::SearchOutcome> {
     match backend {
         backend::Backend::Gateway => {
             let entry = config.gateway_entry().ok_or_else(|| {

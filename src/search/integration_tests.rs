@@ -32,6 +32,13 @@ async fn fake_web_search(State(seen): State<Seen>, Json(body): Json<Value>) -> J
     }))
 }
 
+async fn fake_web_search_down() -> (axum::http::StatusCode, Json<Value>) {
+    (
+        axum::http::StatusCode::BAD_GATEWAY,
+        Json(json!({"error": {"message": "temporarily unavailable"}})),
+    )
+}
+
 async fn fake_yandex(Json(_): Json<Value>) -> Json<Value> {
     let raw = base64::engine::general_purpose::STANDARD.encode(XML.as_bytes());
     Json(json!({"rawData": raw}))
@@ -57,6 +64,7 @@ async fn setup() -> (String, Seen) {
     let seen = Seen::default();
     let app = Router::new()
         .route("/v1/web-search", post(fake_web_search))
+        .route("/v1/web-search-down", post(fake_web_search_down))
         .route("/v2/web/search", post(fake_yandex))
         .route("/provider/v1/chat/completions", post(fake_chat))
         .with_state(seen.clone());
@@ -127,6 +135,24 @@ async fn yandex_native_search_and_synthesis() {
         .await
         .unwrap();
     assert_eq!(outcome.content, "Rust 1.99 is current [1].");
+    assert_eq!(outcome.sources.len(), 1);
+    assert_eq!(outcome.sources[0].url, "https://yandex.example/rust");
+
+    let synthesis = seen.synthesis.lock().unwrap();
+    let user = synthesis[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(user.contains("https://yandex.example/rust"));
+}
+
+#[tokio::test]
+async fn auto_falls_back_to_yandex_when_commandcode_fails() {
+    let (base, seen) = setup().await;
+    let mut config = config(&base, "auto");
+    config.search_commandcode_url = Some(format!("{base}/v1/web-search-down"));
+    let client = reqwest::Client::new();
+
+    let outcome = execute_outcome(&client, &config, "latest rust release", &settings())
+        .await
+        .unwrap();
     assert_eq!(outcome.sources.len(), 1);
     assert_eq!(outcome.sources[0].url, "https://yandex.example/rust");
 
