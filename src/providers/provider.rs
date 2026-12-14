@@ -143,6 +143,27 @@ impl Model {
         None
     }
 
+    /// Host of this entry's resolved base URL, lowercased and without a port.
+    pub(crate) fn base_host(&self) -> Option<String> {
+        let url = self.resolve_base_url()?;
+        let rest = url.split("://").nth(1).unwrap_or(&url);
+        let host = rest.split('/').next().unwrap_or("");
+        let host = host.split(':').next().unwrap_or(host);
+        Some(host.trim().to_ascii_lowercase()).filter(|h| !h.is_empty())
+    }
+
+    /// Whether this entry talks to OpenRouter.
+    pub fn is_openrouter(&self) -> bool {
+        self.base_host()
+            .is_some_and(|h| h == "openrouter.ai" || h.ends_with(".openrouter.ai"))
+    }
+
+    /// Whether this entry talks to CommandCode's Provider/MOAT API.
+    pub fn is_commandcode(&self) -> bool {
+        self.base_host()
+            .is_some_and(|h| h == "commandcode.ai" || h.ends_with(".commandcode.ai"))
+    }
+
     /// Whether this entry is the klava gateway provider.
     pub fn is_klava(&self) -> bool {
         #[cfg(feature = "klava")]

@@ -91,9 +91,10 @@ pub struct Config {
     #[serde(default)]
     pub search_model: Option<String>,
     /// Search backend family (klava vocabulary): `web_fast`, `web_deep`,
-    /// `web_native`, `yandex`, or `auto`. Maps to the internal engine/mode
-    /// pair. `yandex` runs through the klava gateway (Yandex Search + a
-    /// synthesis completion) and is only available with the klava provider.
+    /// `web_native`, `exa`, `firecrawl`, `parallel`, `perplexity`, `yandex`,
+    /// or `auto`. Maps to the internal engine/mode pair. `yandex` uses the
+    /// Yandex Search API when the gateway is unavailable; otherwise the
+    /// gateway or the selected direct provider runs the search.
     #[serde(default = "default_search_engine")]
     pub search_engine: String,
     /// How much page context to pull into the answer: `low`, `medium`, `high`.
@@ -115,6 +116,30 @@ pub struct Config {
     /// the static config values above are used as-is.
     #[serde(default = "default_search_decide")]
     pub search_decide: bool,
+    /// Search transport. `auto` keeps the Klava gateway when one is available
+    /// and otherwise runs the search directly through the selected model's
+    /// provider (OpenRouter or CommandCode) or Yandex. `gateway`,
+    /// `openrouter`, `commandcode` and `yandex` force one transport.
+    #[serde(default = "default_search_backend")]
+    pub search_backend: String,
+    /// Override for CommandCode's first-party web-search route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_commandcode_url: Option<String>,
+    /// Yandex Search API key. `YANDEX_SEARCH_API_KEY` is used when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_yandex_api_key: Option<String>,
+    /// Yandex Cloud folder id. `YANDEX_FOLDER_ID` is used when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_yandex_folder_id: Option<String>,
+    /// Yandex Search API base URL. Defaults to the public endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_yandex_url: Option<String>,
+    /// Yandex `searchType` (`SEARCH_TYPE_RU`, `SEARCH_TYPE_COM`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_yandex_type: Option<String>,
+    /// Yandex `l10n` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_yandex_l10n: Option<String>,
 
     // ---- Decision model ---------------------------------------------------
     /// The universal decide model id (jigor / System One), naming exactly one
@@ -143,6 +168,51 @@ pub struct Config {
     /// Legacy `active_provider` name, read once during migration.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub active_provider: String,
+}
+
+/// Resolved CommandCode web-search transport.
+#[derive(Debug, Clone)]
+pub struct CommandCodeSearchConfig {
+    /// Bearer key for the web-search route.
+    pub key: String,
+    /// Full `/v1/web-search` URL.
+    pub url: String,
+    /// Model entry used to synthesize the answer. It is normally the same
+    /// CommandCode entry that supplied the key.
+    pub synthesis: Model,
+}
+
+/// Resolved Yandex Search API transport.
+#[derive(Debug, Clone)]
+pub struct YandexSearchConfig {
+    pub api_key: String,
+    pub folder_id: String,
+    /// Base URL, without the `/v2/web/search` path.
+    pub url: String,
+    pub search_type: String,
+    pub l10n: String,
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
+/// Derive the first-party web-search URL from a CommandCode base URL.
+fn commandcode_web_search_url(entry: &Model) -> Option<String> {
+    let base = entry.resolve_base_url()?;
+    let parts: Vec<&str> = base.split('/').take(3).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    Some(format!("{}/v1/web-search", parts.join("/")))
+}
+
+fn default_yandex_url() -> String {
+    "https://searchapi.api.cloud.yandex.net".to_string()
 }
 
 /// Extension settings (`[extensions]`).
@@ -189,6 +259,10 @@ fn default_search_decide() -> bool {
     true
 }
 
+fn default_search_backend() -> String {
+    "auto".to_string()
+}
+
 fn default_decide_model() -> String {
     crate::decision::DEFAULT_DECIDE_MODEL.to_string()
 }
@@ -218,6 +292,13 @@ impl Default for Config {
             search_include_domains: vec![],
             search_exclude_domains: vec![],
             search_decide: default_search_decide(),
+            search_backend: default_search_backend(),
+            search_commandcode_url: None,
+            search_yandex_api_key: None,
+            search_yandex_folder_id: None,
+            search_yandex_url: None,
+            search_yandex_type: None,
+            search_yandex_l10n: None,
             decide_model: default_decide_model(),
             require_decide_for_nested_calls: default_require_decide_for_nested_calls(),
             extensions: ExtensionsConfig::default(),
@@ -293,7 +374,8 @@ impl Config {
         println!("                  Logs full request/response bodies");
         println!();
         println!("enable_websearch: Offer the agent a web-search tool (default: true)");
-        println!("                  Only active with a klava-type search model");
+        println!("                  Uses the Klava gateway when available, otherwise a");
+        println!("                  direct OpenRouter/CommandCode model or Yandex Search");
         println!();
     }
 
@@ -361,18 +443,24 @@ impl Config {
 #enable_token_stats = false
 
 # ---- Web search ----------------------------------------------------------
-# Offer a web-search tool to agents. Only active when the search model is a
-# klava-type model (the search backend is reachable only through the klava
-# gateway) and klava is signed in (`klava login`) or KLAVA_API_KEY is set.
+# Offer a web-search tool to agents (default: true). Search runs through the
+# Klava gateway when a klava-type search model is signed in; otherwise it can
+# run directly through an OpenRouter/CommandCode model or Yandex Search, so a
+# Klava gateway is optional.
 #enable_websearch = true
 
-# Model used to run the search. Defaults to the completion model. The search
-# runs on a klava-type entry with that name (a mixed pool still uses its klava
-# entry, because the backend is only reachable through the gateway).
+# Model used for search synthesis. Defaults to the completion model. For the
+# gateway path it must name a klava-type entry; direct search can use any
+# configured model.
 #search_model = ""
 
-# Search backend family: "auto", "web_fast", "web_deep", "web_native" or
-# "yandex" (Yandex Search via the klava gateway).
+# Transport: "auto" (default), "gateway", "openrouter", "commandcode" or
+# "yandex". `auto` keeps the Klava gateway when available and otherwise picks
+# the provider of the search model.
+#search_backend = "auto"
+
+# Search backend family: "auto", "web_fast", "web_deep", "web_native", "exa",
+# "firecrawl", "parallel", "perplexity" or "yandex".
 #search_engine = "auto"
 
 # How much page context to pull into the answer: "low", "medium" or "high".
@@ -392,6 +480,19 @@ impl Config {
 
 # Let a decision model tune the search settings for each query (default: true).
 #search_decide = true
+
+# Direct CommandCode Exa search. The key is taken from the CommandCode model
+# entry (api_key or api_key_name), then COMMANDCODE_API_KEY / CMD_API_KEY. The
+# URL defaults to https://api.commandcode.ai/v1/web-search.
+#search_commandcode_url = ""
+
+# Direct Yandex Search API. Both values are required; the environment
+# variables YANDEX_SEARCH_API_KEY and YANDEX_FOLDER_ID work too.
+#search_yandex_api_key = ""
+#search_yandex_folder_id = ""
+#search_yandex_url = "https://searchapi.api.cloud.yandex.net"
+#search_yandex_type = "SEARCH_TYPE_RU"
+#search_yandex_l10n = "LOCALIZATION_RU"
 
 # ---- Decision model ------------------------------------------------------
 # One decide model (jigor / System One) serves every classifier call klava
@@ -631,11 +732,26 @@ impl Config {
                 names.push(name);
             }
         }
-        if self.websearch_available()
-            && let Some(name) = self.resolve_search_model()
-            && !names.contains(&name)
-        {
-            names.push(name);
+        if self.websearch_available() {
+            let engine = crate::search::settings::Engine::parse(&self.search_engine);
+            let search_name = match crate::search::backend::resolve(self, engine) {
+                Some(crate::search::backend::Backend::Gateway) => self.resolve_search_model(),
+                Some(crate::search::backend::Backend::CommandCode) => self
+                    .commandcode_search_config()
+                    .map(|cfg| cfg.synthesis.name),
+                Some(crate::search::backend::Backend::OpenRouter) => {
+                    self.openrouter_entry().map(|m| m.name.clone())
+                }
+                Some(crate::search::backend::Backend::Yandex) => {
+                    self.native_search_entry().map(|m| m.name.clone())
+                }
+                None => None,
+            };
+            if let Some(name) = search_name
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
         }
 
         let mut entries = Vec::new();
@@ -851,26 +967,144 @@ impl Config {
         }
     }
 
-    /// Whether web search should be active for this setup: enabled in config,
-    /// the search model is served by the klava gateway, and klava is
-    /// authenticated (saved `klava login` session or an explicit key).
-    /// The search backend is only reachable through the klava gateway, so the
-    /// feature stays off for every other model.
+    /// Whether web search should be active for this setup: enabled in config
+    /// and at least one transport can run (the Klava gateway, a direct
+    /// OpenRouter/CommandCode model, or Yandex Search credentials).
     pub fn websearch_available(&self) -> bool {
-        self.enable_websearch && self.search_entry().is_some()
+        self.enable_websearch
+            && crate::search::backend::resolve(
+                self,
+                crate::search::settings::Engine::parse(&self.search_engine),
+            )
+            .is_some()
     }
 
-    /// The connection a web search runs on: a `type = "klava"` entry from the
-    /// search model's pool that has credentials.
-    ///
-    /// Pools may mix endpoints (the same model name on klava and OpenRouter),
-    /// but the search backend is a klava gateway feature, so the search does
-    /// not participate in `routing` — it always uses a klava entry.
-    pub fn search_entry(&self) -> Option<&Model> {
+    /// The selected search model's routable entry (the search model when
+    /// configured, otherwise the completion model).
+    pub fn search_model_entry(&self) -> Option<&Model> {
+        let name = self.resolve_search_model()?;
+        self.resolve_model(&name)
+    }
+
+    /// A `type = "klava"` entry from the search model's pool that has
+    /// credentials. Pools may mix endpoints, but the plugin search backend is
+    /// a klava gateway feature, so this always selects a klava entry.
+    pub fn gateway_entry(&self) -> Option<&Model> {
         let name = self.resolve_search_model()?;
         self.pool(&name)
             .into_iter()
             .find(|m| m.is_klava() && m.has_klava_auth())
+    }
+
+    /// Backwards-compatible name for [`Self::gateway_entry`].
+    pub fn search_entry(&self) -> Option<&Model> {
+        self.gateway_entry()
+    }
+
+    /// A usable OpenRouter entry for direct plugin search.
+    pub fn openrouter_entry(&self) -> Option<&Model> {
+        if let Some(entry) = self
+            .search_model_entry()
+            .filter(|m| m.is_openrouter() && m.api_key().is_some())
+        {
+            return Some(entry);
+        }
+        if let Some(entry) = self
+            .default_completion()
+            .filter(|m| m.is_openrouter() && m.api_key().is_some())
+        {
+            return Some(entry);
+        }
+        self.models
+            .iter()
+            .find(|m| m.is_openrouter() && m.api_key().is_some())
+    }
+
+    /// The first usable CommandCode entry, preferring the search and
+    /// completion models.
+    pub fn commandcode_entry(&self) -> Option<&Model> {
+        for entry in [self.search_model_entry(), self.default_completion()]
+            .into_iter()
+            .flatten()
+        {
+            if entry.is_commandcode() && entry.is_usable() {
+                return Some(entry);
+            }
+        }
+        self.models
+            .iter()
+            .find(|m| m.is_commandcode() && m.is_usable())
+    }
+
+    /// Resolve CommandCode's web-search key and URL. The key comes from the
+    /// CommandCode model entry (inline key or `api_key_name`), then
+    /// `COMMANDCODE_API_KEY`, then `CMD_API_KEY`.
+    pub fn commandcode_search_config(&self) -> Option<CommandCodeSearchConfig> {
+        let entry = self.commandcode_entry();
+        let key = entry
+            .and_then(Model::api_key)
+            .or_else(|| env_nonempty("COMMANDCODE_API_KEY"))
+            .or_else(|| env_nonempty("CMD_API_KEY"))?;
+        let url = nonempty(self.search_commandcode_url.clone())
+            .or_else(|| env_nonempty("COMMANDCODE_WEB_SEARCH_URL"))
+            .or_else(|| entry.and_then(commandcode_web_search_url))
+            .unwrap_or_else(|| "https://api.commandcode.ai/v1/web-search".to_string());
+        let synthesis = entry
+            .cloned()
+            .or_else(|| self.native_search_entry().cloned())?;
+        Some(CommandCodeSearchConfig {
+            key,
+            url,
+            synthesis,
+        })
+    }
+
+    /// The model used for native-search synthesis. Prefer a non-Klava entry so
+    /// search works with no gateway, then fall back to whatever is usable.
+    pub fn native_search_entry(&self) -> Option<&Model> {
+        if let Some(entry) = self
+            .search_model_entry()
+            .filter(|m| !m.is_klava() && m.is_usable())
+        {
+            return Some(entry);
+        }
+        if let Some(entry) = self
+            .default_completion()
+            .filter(|m| !m.is_klava() && m.is_usable())
+        {
+            return Some(entry);
+        }
+        if let Some(entry) = self.models.iter().find(|m| !m.is_klava() && m.is_usable()) {
+            return Some(entry);
+        }
+        self.search_model_entry()
+            .filter(|m| m.is_usable())
+            .or_else(|| self.default_completion())
+    }
+
+    /// Resolve Yandex Search API credentials from config or the environment.
+    /// Both the key and folder id are required.
+    pub fn yandex_search_config(&self) -> Option<YandexSearchConfig> {
+        let api_key = nonempty(self.search_yandex_api_key.clone())
+            .or_else(|| env_nonempty("YANDEX_SEARCH_API_KEY"))?;
+        let folder_id = nonempty(self.search_yandex_folder_id.clone())
+            .or_else(|| env_nonempty("YANDEX_FOLDER_ID"))?;
+        let url = nonempty(self.search_yandex_url.clone())
+            .or_else(|| env_nonempty("YANDEX_SEARCH_URL"))
+            .unwrap_or_else(default_yandex_url);
+        let search_type = nonempty(self.search_yandex_type.clone())
+            .or_else(|| env_nonempty("YANDEX_SEARCH_TYPE"))
+            .unwrap_or_else(|| "SEARCH_TYPE_RU".to_string());
+        let l10n = nonempty(self.search_yandex_l10n.clone())
+            .or_else(|| env_nonempty("YANDEX_L10N"))
+            .unwrap_or_else(|| "LOCALIZATION_RU".to_string());
+        Some(YandexSearchConfig {
+            api_key,
+            folder_id,
+            url: url.trim_end_matches('/').to_string(),
+            search_type,
+            l10n,
+        })
     }
 }
 
@@ -1521,6 +1755,7 @@ base_url = "https://openrouter.ai/api"
             completion_model: Some("custom".to_string()),
             search_model: Some("search".to_string()),
             enable_websearch: true,
+            search_backend: "gateway".to_string(),
             models: vec![openai_entry("custom"), klava_entry("search")],
             ..Config::default()
         };
@@ -1569,15 +1804,16 @@ base_url = "https://openrouter.ai/api"
 
     #[cfg(feature = "klava")]
     #[test]
-    fn websearch_available_requires_a_klava_search_model() {
+    fn gateway_search_requires_a_klava_search_model() {
         let _guard = AUTH_FILE_TEST_LOCK.lock().unwrap();
         let config = Config {
             completion_model: Some("openai".to_string()),
             models: vec![openai_entry("openai")],
             enable_websearch: true,
+            search_backend: "gateway".to_string(),
             ..Config::default()
         };
-        // Non-klava active model → no web search, even with auth env set.
+        // Non-klava active model → no gateway search, even with auth env set.
         unsafe {
             std::env::set_var("KLAVA_API_KEY", "sk-test");
         }
@@ -1658,6 +1894,7 @@ base_url = "https://openrouter.ai/api"
             completion_model: Some("klava".to_string()),
             models: vec![klava_entry("klava")],
             enable_websearch: true,
+            search_backend: "gateway".to_string(),
             ..Config::default()
         };
         // No api_key, no api_key_name, no saved login at the pointed path.
@@ -1702,11 +1939,104 @@ base_url = "https://openrouter.ai/api"
 
     #[cfg(feature = "klava")]
     #[test]
+    fn websearch_available_with_direct_commandcode() {
+        let config = Config {
+            completion_model: Some("cmd".to_string()),
+            models: vec![Model {
+                name: "cmd".to_string(),
+                provider_type: crate::providers::Type::OpenAICompatible,
+                base_url: Some("https://api.commandcode.ai/provider".to_string()),
+                api_key: Some("sk-cc".to_string()),
+                model: Some("deepseek/deepseek-v4.1-flash".to_string()),
+                ..Model::default()
+            }],
+            enable_websearch: true,
+            ..Config::default()
+        };
+        assert!(config.websearch_available());
+        assert_eq!(
+            crate::search::backend::resolve(&config, crate::search::settings::Engine::Auto),
+            Some(crate::search::backend::Backend::CommandCode)
+        );
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn websearch_available_with_direct_openrouter() {
+        let config = Config {
+            completion_model: Some("or".to_string()),
+            models: vec![Model {
+                name: "or".to_string(),
+                provider_type: crate::providers::Type::OpenAICompatible,
+                base_url: Some("https://openrouter.ai/api".to_string()),
+                api_key: Some("sk-or".to_string()),
+                ..Model::default()
+            }],
+            enable_websearch: true,
+            ..Config::default()
+        };
+        assert!(config.websearch_available());
+        assert_eq!(
+            crate::search::backend::resolve(&config, crate::search::settings::Engine::Auto),
+            Some(crate::search::backend::Backend::OpenRouter)
+        );
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn websearch_available_with_yandex_credentials() {
+        let config = Config {
+            completion_model: Some("custom".to_string()),
+            models: vec![openai_entry("custom")],
+            enable_websearch: true,
+            search_backend: "yandex".to_string(),
+            search_yandex_api_key: Some("yandex-key".to_string()),
+            search_yandex_folder_id: Some("folder".to_string()),
+            ..Config::default()
+        };
+        assert!(config.websearch_available());
+        assert_eq!(
+            crate::search::backend::resolve(&config, crate::search::settings::Engine::Auto),
+            Some(crate::search::backend::Backend::Yandex)
+        );
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
+    fn direct_commandcode_search_can_use_a_non_active_model() {
+        let config = Config {
+            completion_model: Some("klava".to_string()),
+            models: vec![
+                Model {
+                    api_key: Some("sk-klava".to_string()),
+                    ..klava_entry("klava")
+                },
+                Model {
+                    name: "cmd".to_string(),
+                    provider_type: crate::providers::Type::OpenAICompatible,
+                    base_url: Some("https://api.commandcode.ai/provider".to_string()),
+                    api_key: Some("sk-cc".to_string()),
+                    ..Model::default()
+                },
+            ],
+            enable_websearch: true,
+            search_backend: "commandcode".to_string(),
+            ..Config::default()
+        };
+        let search = config.commandcode_search_config().unwrap();
+        assert_eq!(search.key, "sk-cc");
+        assert_eq!(search.synthesis.name, "cmd");
+        assert!(config.websearch_available());
+    }
+
+    #[cfg(feature = "klava")]
+    #[test]
     fn websearch_available_false_when_no_active_model() {
         let config = Config {
             completion_model: Some("missing".to_string()),
             models: vec![klava_entry("klava")],
             enable_websearch: true,
+            search_backend: "gateway".to_string(),
             ..Config::default()
         };
         assert!(!config.websearch_available());

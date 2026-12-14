@@ -105,6 +105,24 @@ impl ContextSize {
         }
     }
 
+    /// Passages requested from the search API.
+    pub fn max_passages(self) -> usize {
+        match self {
+            ContextSize::Low => 1,
+            ContextSize::Medium => 2,
+            ContextSize::High => 3,
+        }
+    }
+
+    /// Maximum characters of snippets sent to the synthesis model.
+    pub fn source_budget(self) -> usize {
+        match self {
+            ContextSize::Low => 4_000,
+            ContextSize::Medium => 8_000,
+            ContextSize::High => 12_000,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             ContextSize::Low => "low",

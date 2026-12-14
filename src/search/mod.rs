@@ -6,17 +6,30 @@
 //! search settings, runs the search, and feeds the result back upstream until
 //! the model answers normally.
 //!
-//! The search itself runs through the **search model's** chat-completions
-//! endpoint (`search_model`, defaulting to the completion model) with a search
-//! plugin attached (see [`wire`] and [`settings`]), so it is billed the same
-//! way as any other request and no gateway identity leaks into names or
-//! messages. The backend is only reachable through a `type = "klava"` model,
-//! which is what gates the feature.
+//! The transport is selected by [`backend`]:
+//!
+//! * the **Klava gateway** runs the OpenRouter-style search plugin server-side
+//!   (Yandex Search + synthesis), as before;
+//! * a direct **OpenRouter** model runs the same plugin itself;
+//! * a direct **CommandCode** model uses the first-party `/v1/web-search`
+//!   route (Exa-backed) and synthesizes locally;
+//! * **Yandex Search API** credentials run the search directly and synthesize
+//!   locally.
+//!
+//! The last three make web search work with no Klava gateway at all. When the
+//! gateway is available it remains the default, so existing setups are
+//! unchanged; `search_backend` can force `commandcode`, `yandex`,
+//! `openrouter` or `gateway`.
 
+pub mod backend;
+pub mod commandcode;
 pub mod routing;
 pub mod settings;
 pub mod stream;
+pub mod synth;
 pub mod wire;
+pub mod xml;
+pub mod yandex;
 
 #[cfg(feature = "decide")]
 pub mod decide;
@@ -29,6 +42,65 @@ use crate::models::openai;
 use reqwest::Client;
 use serde_json::{Value, json};
 use settings::SearchSettings;
+
+/// One document returned by a direct search backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Document {
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+}
+
+impl Document {
+    /// Host of the document URL, lowercased.
+    pub fn domain(&self) -> String {
+        self.url
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
+
+/// Apply include/exclude domain filters to direct search results.
+pub(crate) fn filter_documents(
+    mut documents: Vec<Document>,
+    include: &[String],
+    exclude: &[String],
+) -> Vec<Document> {
+    if !include.is_empty() {
+        documents.retain(|doc| {
+            include
+                .iter()
+                .any(|domain| host_matches(&doc.domain(), domain))
+        });
+    }
+    if !exclude.is_empty() {
+        documents.retain(|doc| {
+            !exclude
+                .iter()
+                .any(|domain| host_matches(&doc.domain(), domain))
+        });
+    }
+    documents
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    let domain = domain
+        .trim()
+        .trim_start_matches("www.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() {
+        return false;
+    }
+    let host = host.trim_start_matches("www.").trim_end_matches('.');
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
 
 /// Name of the injected tool, as the model sees it.
 pub const TOOL_NAME: &str = "web_search";
@@ -307,25 +379,93 @@ pub async fn execute(
 }
 
 /// Run one search and return its structured outcome (answer text plus cited
-/// sources). Rendering to the agent-visible string is left to the caller.
+/// sources). The transport is selected by [`backend::resolve`]; the gateway
+/// and OpenRouter paths send a search plugin, while CommandCode and Yandex run
+/// their own API and synthesize locally.
 pub async fn execute_outcome(
     client: &Client,
     config: &Config,
     query: &str,
     settings: &SearchSettings,
 ) -> Result<wire::SearchOutcome> {
-    let entry = config
-        .search_entry()
-        .cloned()
-        .ok_or_else(|| Error::Internal("No search model configured".to_string()))?;
-    let name = entry.name.clone();
+    let backend = backend::resolve(config, settings.engine).ok_or_else(|| {
+        Error::Internal(
+            "Web search is not configured. Set up a Klava search model, an OpenRouter or \
+             CommandCode search model, or Yandex Search credentials."
+                .to_string(),
+        )
+    })?;
+    tracing::debug!(
+        "web search backend: {} (engine {})",
+        match backend {
+            backend::Backend::Gateway => "gateway",
+            backend::Backend::OpenRouter => "openrouter",
+            backend::Backend::CommandCode => "commandcode",
+            backend::Backend::Yandex => "yandex",
+        },
+        settings.engine.as_str()
+    );
 
+    match backend {
+        backend::Backend::Gateway => {
+            let entry = config.gateway_entry().ok_or_else(|| {
+                Error::Internal("No authenticated Klava search entry".to_string())
+            })?;
+            execute_plugin(client, config, query, settings, entry).await
+        }
+        backend::Backend::OpenRouter => {
+            let entry = config.openrouter_entry().ok_or_else(|| {
+                Error::Internal("No usable OpenRouter entry for web search".to_string())
+            })?;
+            execute_plugin(client, config, query, settings, entry).await
+        }
+        backend::Backend::CommandCode => {
+            let search = config.commandcode_search_config().ok_or_else(|| {
+                Error::Internal("CommandCode web search is not configured".to_string())
+            })?;
+            let documents = commandcode::search(client, &search.url, &search.key, query, settings)
+                .await
+                .map_err(Error::Upstream)?;
+            Ok(synth::synthesize(
+                client,
+                config,
+                &search.synthesis,
+                query,
+                settings,
+                &documents,
+            )
+            .await)
+        }
+        backend::Backend::Yandex => {
+            let search = config
+                .yandex_search_config()
+                .ok_or_else(|| Error::Internal("Yandex Search is not configured".to_string()))?;
+            let entry = config.native_search_entry().ok_or_else(|| {
+                Error::Internal("No model configured for search synthesis".to_string())
+            })?;
+            let documents = yandex::search(client, &search, query, settings)
+                .await
+                .map_err(Error::Upstream)?;
+            Ok(synth::synthesize(client, config, entry, query, settings, &documents).await)
+        }
+    }
+}
+
+/// Run a search through a provider that executes the OpenRouter-style search
+/// plugin itself (the Klava gateway or OpenRouter).
+async fn execute_plugin(
+    client: &Client,
+    config: &Config,
+    query: &str,
+    settings: &SearchSettings,
+    entry: &crate::providers::Model,
+) -> Result<wire::SearchOutcome> {
+    let name = entry.name.clone();
     let url = entry.chat_completions_url().unwrap_or_default();
     tracing::debug!("Running web search via {} for model {}", url, name);
 
     let req = wire::build_request(query, &entry.upstream_model(), settings);
-    let response =
-        crate::proxy::send_openai_request_via(client, config, &req, Some(&entry)).await?;
+    let response = crate::proxy::send_openai_request_via(client, config, &req, Some(entry)).await?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -344,7 +484,7 @@ pub async fn execute_outcome(
             };
             let req = wire::build_request(query, &entry.upstream_model(), &fallback);
             let response =
-                crate::proxy::send_openai_request_via(client, config, &req, Some(&entry)).await?;
+                crate::proxy::send_openai_request_via(client, config, &req, Some(entry)).await?;
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
@@ -694,3 +834,6 @@ mod tests {
         assert_eq!(s.max_results, 6);
     }
 }
+
+#[cfg(test)]
+mod integration_tests;

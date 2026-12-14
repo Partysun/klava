@@ -104,6 +104,24 @@ the search model when web search is actually on), so a custom OpenAI-compatible
 setup keeps working — and starts without a login prompt — while Klava is logged
 out or its API is unavailable.
 
+#### Web search
+
+`enable_websearch = true` (default) offers agents a `web_search` tool. Search
+runs through the Klava gateway when a signed-in `type = "klava"` search model is
+available. Without a gateway it can run directly:
+
+- **CommandCode**: uses the same model entry's key and
+  `https://api.commandcode.ai/v1/web-search` (Exa-backed);
+- **OpenRouter**: sends the search plugin to the OpenRouter model itself;
+- **Yandex**: uses `YANDEX_SEARCH_API_KEY` + `YANDEX_FOLDER_ID` (or the
+  `search_yandex_*` config fields) against Yandex Search API v2.
+
+`search_backend` selects `auto` (default), `gateway`, `openrouter`,
+`commandcode` or `yandex`. `search_engine` still chooses the retrieval family
+(`web_fast`, `web_deep`, `yandex`, ...), and synthesis uses a configured model
+with no gateway required. A direct search is billed by the provider that
+serves it, exactly like a normal chat request.
+
 #### Managed background service (Linux/systemd, macOS/launchd)
 
 `klava launch` (and `klava up --daemon`) manage the proxy as a per-port

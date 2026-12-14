@@ -102,8 +102,11 @@ jigor = { version = "0.1.14", default-features = false, optional = true }
 
 # Optional dependencies for qwen-code feature
 sha2 = { version = "0.11", optional = true }
-base64 = { version = "0.23.1", optional = true }
 rand = { version = "0.10", optional = true }
+
+# Native web-search backends (Yandex XML responses, CommandCode JSON).
+base64 = "0.23.1"
+quick-xml = { version = "0.38", default-features = false, features = ["serialize"] }
 
 # Daemonize (Unix only; daemon.rs has a #[cfg(not(unix))] fallback).
 # Keep every target-specific table BELOW the shared [dependencies] one:
@@ -122,8 +125,8 @@ telemetry = []
 # The decision model (jigor / System One) that tunes web-search settings.
 # klava's search tool itself always compiles; this only gates the tuning step.
 decide = ["dep:jigor"]
-qwen-code = ["dep:sha2", "dep:base64", "dep:rand"]
-klava = ["dep:sha2", "dep:base64", "dep:rand"]
+qwen-code = ["dep:sha2", "dep:rand"]
+klava = ["dep:sha2", "dep:rand"]
 # Examples using qwen-code feature
 [[example]]
 name = "qwen_auth_flow"
