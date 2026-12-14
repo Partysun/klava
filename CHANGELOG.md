@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.11] - 2026-12-14
+
+### Fixed
+
+- **OpenCode offers the full reasoning-effort scale, including `max`.** The
+  generated `opencode.json` model entries now declare explicit `none` through
+  `max` variants with their `reasoningEffort` option instead of relying on
+  OpenCode's generic openai-compatible defaults, which only covered
+  `low`/`medium`/`high`. Variants above `reasoning_effort_cap` are omitted
+  rather than marked `disabled`, so the picker only offers levels klava will
+  not clamp.
+
 ## [0.3.10] - 2026-12-14
 
 ### Added
