@@ -84,16 +84,18 @@ impl OpencodeRunner {
         names
     }
 
-    /// Write klava's effort policy into an opencode model entry.
+    /// Write klava's effort levels into an opencode model entry.
     ///
-    /// `reasoning: true` tells opencode the model reasons, which is what makes
-    /// it offer effort variants for a provider model it has no models.dev entry
-    /// for. `variants.<level>.disabled` hides the levels the configured cap
-    /// forbids, so the picker never offers a value klava would only clamp.
+    /// Opencode's generic openai-compatible provider only knows
+    /// `low`/`medium`/`high` by default, so `xhigh` and `max` never appear in
+    /// its variant picker even though klava accepts them. Declare every allowed
+    /// level explicitly, with a `reasoningEffort` provider option so picking
+    /// the variant makes opencode send `reasoning_effort` in the request body.
+    /// Levels above the configured cap are omitted, so the picker never offers
+    /// a value klava would only clamp.
     ///
-    /// opencode turns the selected variant into `reasoning_effort` in the
-    /// request body; klava then treats it as the client's own level, which
-    /// outranks every configured default.
+    /// `reasoning: true` is kept for older opencode versions that unlocked the
+    /// variant picker from that flag.
     fn apply_effort_settings(
         map: &mut serde_json::Map<String, serde_json::Value>,
         config: &crate::config::Config,
@@ -103,37 +105,28 @@ impl OpencodeRunner {
             return;
         };
         let policy = crate::effort::EffortPolicy::for_entry(config, entry);
-        if !policy.is_configured() {
-            return;
-        }
+        let cap = policy.cap();
 
         map.insert("reasoning".to_string(), serde_json::json!(true));
 
-        let Some(cap) = policy.cap() else {
-            return;
+        // Keep any user-defined variants, but replace klava's level variants
+        // so stale `disabled` markers from older releases are cleaned up.
+        let mut variants = match map.remove("variants") {
+            Some(serde_json::Value::Object(existing)) => existing,
+            _ => serde_json::Map::new(),
         };
-        let mut disabled = serde_json::Map::new();
         for level in crate::models::openai::ReasoningEffort::ALL {
-            if level.rank() > cap.rank() {
-                disabled.insert(
-                    level.variant_name().to_string(),
-                    serde_json::json!({ "disabled": true }),
-                );
+            let variant = level.variant_name();
+            variants.remove(variant);
+            if cap.is_some_and(|cap| level.rank() > cap.rank()) {
+                continue;
             }
+            variants.insert(
+                variant.to_string(),
+                serde_json::json!({ "reasoningEffort": variant }),
+            );
         }
-        if disabled.is_empty() {
-            return;
-        }
-        match map.get_mut("variants") {
-            Some(serde_json::Value::Object(existing)) => {
-                for (level, value) in disabled {
-                    existing.insert(level, value);
-                }
-            }
-            _ => {
-                map.insert("variants".to_string(), serde_json::Value::Object(disabled));
-            }
-        }
+        map.insert("variants".to_string(), serde_json::Value::Object(variants));
     }
 
     pub fn is_klava_model(cfg: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -278,10 +271,9 @@ impl AgentRunner for OpencodeRunner {
                 })
             };
 
-            // Mirror klava's effort policy into opencode's model entry: the
-            // capability unlocks the variant picker, and levels above the
-            // configured cap are marked unsupported so the picker cannot offer
-            // a value klava would only clamp anyway.
+            // Mirror klava's effort levels into opencode's model entry so the
+            // picker includes the full scale (up to `max`), minus levels above
+            // the configured cap that klava would only clamp anyway.
             if let Some(config) = &klava_config
                 && let serde_json::Value::Object(ref mut map) = entry
             {
@@ -435,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_settings_unlock_the_variant_picker() {
+    fn effort_settings_expose_the_whole_scale_including_max() {
         let config = effort_config(Some("high"), None, None);
         let mut entry = serde_json::Map::new();
         OpencodeRunner::apply_effort_settings(
@@ -444,12 +436,28 @@ mod tests {
             "~deepseek/deepseek-flash-latest",
         );
         assert_eq!(entry["reasoning"], json!(true));
-        // No cap: every level opencode knows stays available.
-        assert!(entry.get("variants").is_none());
+        let variants = entry["variants"].as_object().unwrap();
+        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(variants[level]["reasoningEffort"], json!(level));
+        }
     }
 
     #[test]
-    fn the_cap_disables_the_variants_above_it() {
+    fn no_effort_config_still_exposes_max() {
+        let config = effort_config(None, None, None);
+        let mut entry = serde_json::Map::new();
+        OpencodeRunner::apply_effort_settings(
+            &mut entry,
+            &config,
+            "~deepseek/deepseek-flash-latest",
+        );
+        assert_eq!(entry["reasoning"], json!(true));
+        let variants = entry["variants"].as_object().unwrap();
+        assert_eq!(variants["max"]["reasoningEffort"], json!("max"));
+    }
+
+    #[test]
+    fn the_cap_omits_variants_above_it() {
         let config = effort_config(None, Some("max"), Some("high"));
         let mut entry = serde_json::Map::new();
         OpencodeRunner::apply_effort_settings(
@@ -458,22 +466,32 @@ mod tests {
             "~deepseek/deepseek-flash-latest",
         );
         let variants = entry["variants"].as_object().unwrap();
-        assert_eq!(variants["xhigh"]["disabled"], json!(true));
-        assert_eq!(variants["max"]["disabled"], json!(true));
-        assert!(!variants.contains_key("high"));
-        assert!(!variants.contains_key("low"));
+        assert!(!variants.contains_key("xhigh"));
+        assert!(!variants.contains_key("max"));
+        assert_eq!(variants["high"]["reasoningEffort"], json!("high"));
+        assert_eq!(variants["low"]["reasoningEffort"], json!("low"));
     }
 
     #[test]
-    fn no_effort_config_leaves_the_model_entry_alone() {
+    fn stale_disabled_markers_are_removed() {
         let config = effort_config(None, None, None);
         let mut entry = serde_json::Map::new();
+        entry.insert(
+            "variants".to_string(),
+            json!({
+                "max": { "disabled": true },
+                "custom": { "reasoningEffort": "high" }
+            }),
+        );
         OpencodeRunner::apply_effort_settings(
             &mut entry,
             &config,
             "~deepseek/deepseek-flash-latest",
         );
-        assert!(entry.is_empty(), "entry: {entry:?}");
+        let variants = entry["variants"].as_object().unwrap();
+        assert_eq!(variants["max"]["reasoningEffort"], json!("max"));
+        assert!(variants["max"].get("disabled").is_none());
+        assert_eq!(variants["custom"]["reasoningEffort"], json!("high"));
     }
 
     #[test]

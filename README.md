@@ -304,9 +304,10 @@ flag into its unit/plist, so a launch-scoped level applies for as long as that
 service config is in place.
 
 klava also mirrors the policy into the harness where it has a config hook:
-`klava launch opencode` marks each klava model as reasoning-capable (so the
-variant picker offers levels) and disables the variants above the configured
-cap. A variant you pick in opencode is sent as `reasoning_effort` and wins over
+`klava launch opencode` writes each klava model's effort variants explicitly
+(`none` through `max`), so the picker offers the full scale even for a generic
+openai-compatible provider, and omits the variants above the configured cap.
+A variant you pick in opencode is sent as `reasoning_effort` and wins over
 klava's default, exactly as the table above says.
 
 Notice: `xhigh` and `max` are extensions, not universal OpenAI values. The
