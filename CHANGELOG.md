@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Web search can run without the Klava gateway.** `search_backend` now
+  selects `auto` (default), `gateway`, `openrouter`, `commandcode` or `yandex`.
+  Without a gateway, klava calls OpenRouter's search plugin directly, uses
+  CommandCode's Exa-backed `/v1/web-search` route, or queries Yandex Search API
+  v2 and synthesizes the answer with a configured model. `auto` keeps the
+  gateway when it is available, falls back to another direct backend if the
+  selected one fails, and keeps search disabled when no transport is usable.
+  CommandCode search uses the model entry's key (or `COMMANDCODE_API_KEY` /
+  `CMD_API_KEY`); Yandex uses `YANDEX_SEARCH_API_KEY` + `YANDEX_FOLDER_ID` or
+  the new `search_yandex_*` fields.
+
 ## [0.3.9] - 2026-12-13
 
 ### Fixed
