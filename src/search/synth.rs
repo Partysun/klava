@@ -22,6 +22,7 @@ pub async fn synthesize(
     query: &str,
     settings: &SearchSettings,
     documents: &[Document],
+    session_id: Option<&str>,
 ) -> SearchOutcome {
     if documents.is_empty() {
         return SearchOutcome {
@@ -30,9 +31,11 @@ pub async fn synthesize(
         };
     }
 
-    let content = synthesize_text(client, config, entry, query, settings, documents)
-        .await
-        .unwrap_or_else(|| fallback_answer(query, documents));
+    let content = synthesize_text(
+        client, config, entry, query, settings, documents, session_id,
+    )
+    .await
+    .unwrap_or_else(|| fallback_answer(query, documents));
     let sources = select_sources(&content, documents);
     SearchOutcome { content, sources }
 }
@@ -46,14 +49,21 @@ async fn synthesize_text(
     query: &str,
     settings: &SearchSettings,
     documents: &[Document],
+    session_id: Option<&str>,
 ) -> Option<String> {
     let body = build_body(entry, query, settings, documents);
-    let response = crate::proxy::send_openai_request_via(client, config, &body, Some(entry))
-        .await
-        .map_err(|e| {
-            tracing::warn!("web search: synthesis request failed: {e}");
-        })
-        .ok()?;
+    let response = crate::proxy::send_openai_request_with_session_via(
+        client,
+        config,
+        &body,
+        Some(entry),
+        session_id,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!("web search: synthesis request failed: {e}");
+    })
+    .ok()?;
 
     if !response.status().is_success() {
         let status = response.status();

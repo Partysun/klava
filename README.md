@@ -138,6 +138,12 @@ base_url = "https://api.commandcode.ai/provider"
 api_key_name = "CMD_API_KEY"
 ```
 
+CommandCode's Provider API requires a per-conversation
+`CommandCode-Session-Id` on chat, responses and messages endpoints. klava
+derives one from the conversation's first user turn (or forwards the session
+headers sent by coding agents) and sends it on requests to CommandCode or the
+Klava gateway, including nested web-search synthesis calls.
+
 #### Managed background service (Linux/systemd, macOS/launchd)
 
 `klava launch` (and `klava up --daemon`) manage the proxy as a per-port

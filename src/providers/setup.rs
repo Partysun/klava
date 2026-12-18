@@ -430,6 +430,16 @@ pub async fn check_entry(entry: &Model) -> Result<String, String> {
     if let Some(key) = entry.api_key() {
         request = request.bearer_auth(key);
     }
+    if entry.is_commandcode() || entry.is_klava() {
+        request = request.header(
+            crate::session::HEADER,
+            crate::session::derive_from_text(&format!(
+                "klava-check:{}:{}",
+                entry.name,
+                entry.upstream_model()
+            )),
+        );
+    }
     let response = request
         .json(&body)
         .send()

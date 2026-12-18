@@ -207,7 +207,7 @@ pub async fn test_provider(
     }
     // The main request consumes `auth_headers`; clone now so the effort probe
     // can send the same headers a moment later.
-    let probe_auth = auth_headers.clone();
+    let mut probe_auth = auth_headers.clone();
 
     // Determine URL and model
     let url = provider_config
@@ -254,6 +254,15 @@ pub async fn test_provider(
         extra: json!({}),
     };
 
+    // CommandCode's Provider API requires a session id; gateway entries get
+    // one too so it can be forwarded for prompt-cache billing.
+    let session_id = crate::session::for_entry(provider_config, None, &test_req);
+    if let Some(sid) = session_id.as_deref() {
+        let mut headers = probe_auth.take().unwrap_or_default();
+        crate::session::insert_header(&mut headers, sid);
+        probe_auth = Some(headers);
+    }
+
     // Build request payload (same transformations as proxy.rs)
     let mut request_payload = serde_json::to_value(&test_req)?;
 
@@ -286,6 +295,9 @@ pub async fn test_provider(
 
     if let Some(headers) = auth_headers {
         req_builder = req_builder.headers(headers);
+    }
+    if let Some(sid) = session_id.as_deref() {
+        req_builder = req_builder.header(crate::session::HEADER, sid);
     }
 
     // OpenRouter-specific headers (mirror proxy.rs)

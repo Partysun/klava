@@ -872,6 +872,112 @@ json.dump({"decision": "replace", "payload": payload}, sys.stdout)
         assert_eq!(sent[0]["model"], "completion-model");
     }
 
+    #[cfg(feature = "klava")]
+    #[tokio::test]
+    async fn forwards_or_derives_the_commandcode_session_id() {
+        let seen = Arc::new(Mutex::new(Vec::<axum::http::HeaderMap>::new()));
+        let capture = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |req: HttpRequest<Body>| {
+                let capture = capture.clone();
+                async move {
+                    capture.lock().unwrap().push(req.headers().clone());
+                    json_response(&json!({
+                        "id": "c1",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "m",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "hi"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let router = build_proxy(&format!("http://127.0.0.1:{port}"));
+
+        let request = |body: Value, session: Option<&'static str>| {
+            let mut builder = HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json");
+            if let Some(session) = session {
+                builder = builder.header("x-session-id", session);
+            }
+            builder.body(Body::from(body.to_string())).unwrap()
+        };
+
+        // An agent-provided session header is mapped to CommandCode's own.
+        let resp = router
+            .clone()
+            .oneshot(request(
+                json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]}),
+                Some("opencode-session-1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // Without one, a stable per-conversation id is derived.
+        let resp = router
+            .clone()
+            .oneshot(request(
+                json!({"model": "m", "messages": [{"role": "user", "content": "derived chat"}]}),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let resp = router
+            .clone()
+            .oneshot(request(
+                json!({
+                    "model": "m",
+                    "messages": [
+                        {"role": "user", "content": "derived chat"},
+                        {"role": "assistant", "content": "hi"},
+                        {"role": "user", "content": "follow-up"}
+                    ]
+                }),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let resp = router
+            .clone()
+            .oneshot(request(
+                json!({"model": "m", "messages": [{"role": "user", "content": "other"}]}),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        let seen = seen.lock().unwrap();
+        let header = |i: usize| {
+            seen[i]
+                .get("commandcode-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(header(0).as_deref(), Some("opencode-session-1"));
+        let derived = header(1).expect("derived session id");
+        assert!(derived.starts_with("klava-"), "derived: {derived}");
+        assert_eq!(header(2).as_deref(), Some(derived.as_str()));
+        let other = header(3).expect("derived session id");
+        assert_ne!(other, derived);
+    }
+
     #[tokio::test]
     async fn a_request_that_names_a_model_routes_to_it() {
         let log = Arc::new(Mutex::new(vec![]));

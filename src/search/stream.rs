@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::models::openai;
 use crate::search::{
-    SearchCall, TOOL_NAME, append_search_results, execute, extract_query, inject_tool,
+    SearchCall, TOOL_NAME, append_search_results, execute_with_session, extract_query, inject_tool,
     resolve_settings, user_context,
 };
 use async_stream::stream;
@@ -61,6 +61,7 @@ pub fn drive(
     mut openai_req: openai::OpenAIRequest,
     entry: crate::providers::Model,
     first_response: reqwest::Response,
+    session_id: Option<String>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>> {
     let user_context = user_context(&openai_req);
     Box::pin(stream! {
@@ -72,11 +73,12 @@ pub fn drive(
 
         loop {
             if !first {
-                match crate::proxy::send_openai_request_via(
+                match crate::proxy::send_openai_request_with_session_via(
                     &client,
                     &config,
                     &openai_req,
                     Some(&entry),
+                    session_id.as_deref(),
                 )
                 .await
                 {
@@ -179,7 +181,15 @@ pub fn drive(
                         settings.context.as_str(),
                         settings.max_results
                     );
-                    let result = match execute(&client, &config, &call.query, &settings).await {
+                    let result = match execute_with_session(
+                        &client,
+                        &config,
+                        &call.query,
+                        &settings,
+                        session_id.as_deref(),
+                    )
+                    .await
+                    {
                         Ok(result) => result,
                         Err(e) => {
                             tracing::warn!("Web search failed: {e}");

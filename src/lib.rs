@@ -21,6 +21,7 @@ pub mod responses;
 pub mod search;
 pub mod self_upgrade;
 pub mod server;
+pub mod session;
 pub mod stream_converter;
 pub mod telemetry;
 pub mod test_helpers;

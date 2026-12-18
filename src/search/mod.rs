@@ -373,9 +373,23 @@ pub async fn execute(
     query: &str,
     settings: &SearchSettings,
 ) -> Result<String> {
-    Ok(execute_outcome(client, config, query, settings)
-        .await?
-        .render())
+    execute_with_session(client, config, query, settings, None).await
+}
+
+/// Like [`execute`], carrying the conversation session id to the backend so
+/// CommandCode routes can bill cached prompt tokens at the cached rate.
+pub async fn execute_with_session(
+    client: &Client,
+    config: &Config,
+    query: &str,
+    settings: &SearchSettings,
+    session_id: Option<&str>,
+) -> Result<String> {
+    Ok(
+        execute_outcome_with_session(client, config, query, settings, session_id)
+            .await?
+            .render(),
+    )
 }
 
 /// Run one search and return its structured outcome (answer text plus cited
@@ -387,6 +401,17 @@ pub async fn execute_outcome(
     config: &Config,
     query: &str,
     settings: &SearchSettings,
+) -> Result<wire::SearchOutcome> {
+    execute_outcome_with_session(client, config, query, settings, None).await
+}
+
+/// Like [`execute_outcome`], with the client conversation's session id.
+pub async fn execute_outcome_with_session(
+    client: &Client,
+    config: &Config,
+    query: &str,
+    settings: &SearchSettings,
+    session_id: Option<&str>,
 ) -> Result<wire::SearchOutcome> {
     let first = backend::resolve(config, settings.engine).ok_or_else(|| {
         Error::Internal(
@@ -401,7 +426,7 @@ pub async fn execute_outcome(
         settings.engine.as_str()
     );
 
-    let result = run_backend(client, config, first, query, settings).await;
+    let result = run_backend(client, config, first, query, settings, session_id).await;
     if result.is_ok() || backend::Setting::parse(&config.search_backend) != backend::Setting::Auto {
         return result;
     }
@@ -422,7 +447,7 @@ pub async fn execute_outcome(
         if candidate == first || !backend_available(config, candidate) {
             continue;
         }
-        match run_backend(client, config, candidate, query, settings).await {
+        match run_backend(client, config, candidate, query, settings, session_id).await {
             Ok(outcome) => {
                 tracing::info!(
                     "web search: {} succeeded after {} failed",
@@ -456,19 +481,20 @@ async fn run_backend(
     backend: backend::Backend,
     query: &str,
     settings: &SearchSettings,
+    session_id: Option<&str>,
 ) -> Result<wire::SearchOutcome> {
     match backend {
         backend::Backend::Gateway => {
             let entry = config.gateway_entry().ok_or_else(|| {
                 Error::Internal("No authenticated Klava search entry".to_string())
             })?;
-            execute_plugin(client, config, query, settings, entry).await
+            execute_plugin(client, config, query, settings, entry, session_id).await
         }
         backend::Backend::OpenRouter => {
             let entry = config.openrouter_entry().ok_or_else(|| {
                 Error::Internal("No usable OpenRouter entry for web search".to_string())
             })?;
-            execute_plugin(client, config, query, settings, entry).await
+            execute_plugin(client, config, query, settings, entry, session_id).await
         }
         backend::Backend::CommandCode => {
             let search = config.commandcode_search_config().ok_or_else(|| {
@@ -484,6 +510,7 @@ async fn run_backend(
                 query,
                 settings,
                 &documents,
+                session_id,
             )
             .await)
         }
@@ -497,7 +524,10 @@ async fn run_backend(
             let documents = yandex::search(client, &search, query, settings)
                 .await
                 .map_err(Error::Upstream)?;
-            Ok(synth::synthesize(client, config, entry, query, settings, &documents).await)
+            Ok(synth::synthesize(
+                client, config, entry, query, settings, &documents, session_id,
+            )
+            .await)
         }
     }
 }
@@ -510,13 +540,21 @@ async fn execute_plugin(
     query: &str,
     settings: &SearchSettings,
     entry: &crate::providers::Model,
+    session_id: Option<&str>,
 ) -> Result<wire::SearchOutcome> {
     let name = entry.name.clone();
     let url = entry.chat_completions_url().unwrap_or_default();
     tracing::debug!("Running web search via {} for model {}", url, name);
 
     let req = wire::build_request(query, &entry.upstream_model(), settings);
-    let response = crate::proxy::send_openai_request_via(client, config, &req, Some(entry)).await?;
+    let response = crate::proxy::send_openai_request_with_session_via(
+        client,
+        config,
+        &req,
+        Some(entry),
+        session_id,
+    )
+    .await?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -534,8 +572,14 @@ async fn execute_plugin(
                 ..settings.clone()
             };
             let req = wire::build_request(query, &entry.upstream_model(), &fallback);
-            let response =
-                crate::proxy::send_openai_request_via(client, config, &req, Some(entry)).await?;
+            let response = crate::proxy::send_openai_request_with_session_via(
+                client,
+                config,
+                &req,
+                Some(entry),
+                session_id,
+            )
+            .await?;
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();

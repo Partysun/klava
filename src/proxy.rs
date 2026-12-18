@@ -154,6 +154,7 @@ pub async fn proxy_anthropic(
     Extension(extensions): Extension<Arc<crate::extensions::Extensions>>,
     request: Request,
 ) -> Result<Response> {
+    let session_id = crate::session::from_headers(request.headers());
     let body_bytes = read_body_bytes(request).await?;
     let anthropic_req: anthropic::AnthropicRequest = serde_json::from_slice(&body_bytes)?;
 
@@ -191,6 +192,7 @@ pub async fn proxy_anthropic(
             &anthropic_req,
             &query,
             is_streaming,
+            session_id.as_deref(),
         )
         .await;
     }
@@ -255,6 +257,7 @@ pub async fn proxy_anthropic(
                 &route,
                 ClientFormat::Anthropic,
                 None,
+                session_id.as_deref(),
             )
             .await;
         }
@@ -267,11 +270,20 @@ pub async fn proxy_anthropic(
             ClientFormat::Anthropic,
             is_streaming,
             None,
+            session_id.as_deref(),
         )
         .await;
     }
 
-    let response = send_request(&client, &config, &route, &openai_req, &hook_chain).await?;
+    let response = send_request(
+        &client,
+        &config,
+        &route,
+        &openai_req,
+        &hook_chain,
+        session_id.as_deref(),
+    )
+    .await?;
 
     if config.verbose {
         tracing::trace!(
@@ -304,6 +316,7 @@ pub async fn proxy_openai(
     Extension(extensions): Extension<Arc<crate::extensions::Extensions>>,
     request: Request,
 ) -> Result<Response> {
+    let session_id = crate::session::from_headers(request.headers());
     let body_bytes = read_body_bytes(request).await?;
     let openai_req: openai::OpenAIRequest = serde_json::from_slice(&body_bytes)?;
 
@@ -384,6 +397,7 @@ pub async fn proxy_openai(
                 &route,
                 ClientFormat::OpenAi,
                 None,
+                session_id.as_deref(),
             )
             .await;
         }
@@ -396,11 +410,20 @@ pub async fn proxy_openai(
             ClientFormat::OpenAi,
             is_streaming,
             None,
+            session_id.as_deref(),
         )
         .await;
     }
 
-    let response = send_request(&client, &config, &route, &openai_req, &hook_chain).await?;
+    let response = send_request(
+        &client,
+        &config,
+        &route,
+        &openai_req,
+        &hook_chain,
+        session_id.as_deref(),
+    )
+    .await?;
 
     if !response.status().is_success() {
         return Err(handle_upstream_error(response).await);
@@ -460,6 +483,7 @@ async fn send_request(
     route: &ModelRoute,
     openai_req: &openai::OpenAIRequest,
     hook_chain: &HookChain,
+    session_id: Option<&str>,
 ) -> Result<reqwest::Response> {
     let request_payload = build_upstream_payload(route, openai_req);
 
@@ -468,7 +492,15 @@ async fn send_request(
     // request-side rewrite (guardrails, routing).
     let request_payload = hook_chain.execute(HookStage::BeforeUpstream, request_payload, config)?;
 
-    send_openai_payload_via(client, config, &route.entry, openai_req, request_payload).await
+    send_openai_payload_via(
+        client,
+        config,
+        &route.entry,
+        openai_req,
+        request_payload,
+        session_id,
+    )
+    .await
 }
 
 /// Serialize a typed request into the upstream JSON payload, applying the
@@ -523,6 +555,7 @@ pub(crate) async fn send_openai_payload_via(
     entry: &crate::providers::Model,
     openai_req: &openai::OpenAIRequest,
     request_payload: Value,
+    session_id: Option<&str>,
 ) -> Result<reqwest::Response> {
     let url = entry
         .chat_completions_url()
@@ -534,6 +567,12 @@ pub(crate) async fn send_openai_payload_via(
     // Note: no per-request `.timeout()` here — a hard total timeout would cut
     // long streaming responses mid-generation. The client's `read_timeout`
     // (main.rs build_http_client) bounds silent connections instead.
+
+    // CommandCode's Provider API requires a stable session id per
+    // conversation; the Klava gateway forwards it to CommandCode.
+    if let Some(sid) = crate::session::for_entry(entry, session_id, openai_req) {
+        req_builder = req_builder.header(crate::session::HEADER, sid);
+    }
 
     // Conditionally add OpenRouter headers if base URL contains "openrouter"
     if url.contains("openrouter") {
@@ -562,6 +601,19 @@ pub(crate) async fn send_openai_request_via(
     openai_req: &openai::OpenAIRequest,
     entry: Option<&crate::providers::Model>,
 ) -> Result<reqwest::Response> {
+    send_openai_request_with_session_via(client, config, openai_req, entry, None).await
+}
+
+/// Same as [`send_openai_request_via`], carrying the conversation's session
+/// id from the client request so nested search/escalation calls share the
+/// prompt cache.
+pub(crate) async fn send_openai_request_with_session_via(
+    client: &Client,
+    config: &Config,
+    openai_req: &openai::OpenAIRequest,
+    entry: Option<&crate::providers::Model>,
+    session_id: Option<&str>,
+) -> Result<reqwest::Response> {
     let owned;
     let entry = match entry {
         Some(entry) => entry,
@@ -577,7 +629,7 @@ pub(crate) async fn send_openai_request_via(
         .chat_completions_url()
         .ok_or_else(|| Error::Internal(format!("model '{}' has no base URL", entry.name)))?;
     let payload = build_upstream_payload_for(openai_req, &url);
-    send_openai_payload_via(client, config, entry, openai_req, payload).await
+    send_openai_payload_via(client, config, entry, openai_req, payload, session_id).await
 }
 
 // ===== Web search loop =====
@@ -609,6 +661,7 @@ async fn proxy_streaming_search(
     route: &ModelRoute,
     format: ClientFormat,
     responses_req: Option<&crate::models::responses::ResponsesRequest>,
+    session_id: Option<&str>,
 ) -> Result<Response> {
     search::inject_tool(&mut openai_req);
     let model = if route.client_model.is_empty() {
@@ -617,7 +670,7 @@ async fn proxy_streaming_search(
         route.client_model.clone()
     };
 
-    let response = send_request(client, config, route, &openai_req, hook_chain).await?;
+    let response = send_request(client, config, route, &openai_req, hook_chain, session_id).await?;
     if !response.status().is_success() {
         return Err(handle_upstream_error(response).await);
     }
@@ -628,6 +681,7 @@ async fn proxy_streaming_search(
         openai_req,
         route.entry.as_ref().clone(),
         response,
+        session_id.map(str::to_string),
     );
     // The loop forwards upstream SSE bytes; rewrite the model id on each event
     // so the answer carries the name the client asked for.
@@ -665,6 +719,7 @@ async fn proxy_native_search(
     anthropic_req: &anthropic::AnthropicRequest,
     query: &str,
     client_streaming: bool,
+    session_id: Option<&str>,
 ) -> Result<Response> {
     let settings = search::resolve_settings(config, query, None).await;
     tracing::info!(
@@ -675,18 +730,21 @@ async fn proxy_native_search(
         settings.max_results
     );
 
-    let outcome = match search::execute_outcome(client, config, query, &settings).await {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            tracing::warn!("Web search failed: {e}");
-            // Keep the search counted and hand Claude a visible failure rather
-            // than a stream that never completes.
-            search::wire::SearchOutcome {
-                content: format!("Web search failed: {e}"),
-                sources: vec![],
+    let outcome =
+        match search::execute_outcome_with_session(client, config, query, &settings, session_id)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!("Web search failed: {e}");
+                // Keep the search counted and hand Claude a visible failure rather
+                // than a stream that never completes.
+                search::wire::SearchOutcome {
+                    content: format!("Web search failed: {e}"),
+                    sources: vec![],
+                }
             }
-        }
-    };
+        };
 
     let result = search::native::NativeSearchResult {
         query: query.to_string(),
@@ -731,6 +789,7 @@ async fn proxy_with_search(
     format: ClientFormat,
     client_streaming: bool,
     responses_req: Option<&crate::models::responses::ResponsesRequest>,
+    session_id: Option<&str>,
 ) -> Result<Response> {
     search::inject_tool(&mut openai_req);
     // The user's own wording for this turn, so an explicit "use Yandex" is
@@ -740,7 +799,8 @@ async fn proxy_with_search(
     // response. The client's stream preference is honored when rendering.
     openai_req.stream = Some(false);
 
-    let mut response = send_request(client, config, route, &openai_req, hook_chain).await?;
+    let mut response =
+        send_request(client, config, route, &openai_req, hook_chain, session_id).await?;
     if !response.status().is_success() {
         return Err(handle_upstream_error(response).await);
     }
@@ -800,7 +860,15 @@ async fn proxy_with_search(
                 settings.max_results
             );
 
-            let result = match search::execute(client, config, &call.query, &settings).await {
+            let result = match search::execute_with_session(
+                client,
+                config,
+                &call.query,
+                &settings,
+                session_id,
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(e) => {
                     tracing::warn!("Web search failed: {e}");
@@ -825,7 +893,14 @@ async fn proxy_with_search(
             );
         }
 
-        response = send_openai_request_via(client, config, &openai_req, Some(&route.entry)).await?;
+        response = send_openai_request_with_session_via(
+            client,
+            config,
+            &openai_req,
+            Some(&route.entry),
+            session_id,
+        )
+        .await?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -1110,6 +1185,7 @@ pub async fn proxy_responses(
     Extension(extensions): Extension<Arc<crate::extensions::Extensions>>,
     request: Request,
 ) -> Result<Response> {
+    let session_id = crate::session::from_headers(request.headers());
     let body_bytes = read_body_bytes(request).await?;
     let responses_req: crate::models::responses::ResponsesRequest =
         serde_json::from_slice(&body_bytes)?;
@@ -1189,6 +1265,7 @@ pub async fn proxy_responses(
                 &route,
                 ClientFormat::Responses,
                 Some(&responses_req),
+                session_id.as_deref(),
             )
             .await;
         }
@@ -1201,11 +1278,20 @@ pub async fn proxy_responses(
             ClientFormat::Responses,
             is_streaming,
             Some(&responses_req),
+            session_id.as_deref(),
         )
         .await;
     }
 
-    let response = send_request(&client, &config, &route, &openai_req, &hook_chain).await?;
+    let response = send_request(
+        &client,
+        &config,
+        &route,
+        &openai_req,
+        &hook_chain,
+        session_id.as_deref(),
+    )
+    .await?;
 
     if !response.status().is_success() {
         return Err(handle_upstream_error(response).await);
