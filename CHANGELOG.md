@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.12] - 2026-12-18
+
+### Fixed
+
+- **CommandCode requests carry a stable session ID.** Coding-agent session
+  headers (`CommandCode-Session-Id`, `x-session-id`, `x-claude-code-session-id`
+  and other accepted fallbacks) are forwarded to CommandCode and the Klava
+  gateway. When a client sends none, klava derives one from the conversation's
+  first user turn. Covers chat, responses, messages, search loops, synthesis
+  and diagnostic probes, avoiding `session_id_required` failures and restoring
+  prompt-cache billing.
+
 ## [0.3.11] - 2026-12-14
 
 ### Fixed
