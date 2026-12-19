@@ -74,7 +74,10 @@ impl<C: ChatChunkConverter> UniversalConverter<C> {
         let data_payload = Self::extract_data_payload(&raw_event)?;
 
         if trim_ascii(&data_payload) == b"[DONE]" {
-            return Some(raw_event);
+            if self.converter.forwards_done_marker() {
+                return Some(raw_event);
+            }
+            return Some(Vec::new());
         }
 
         // Never swallow upstream error events: forward them verbatim so the
@@ -101,7 +104,10 @@ impl<C: ChatChunkConverter> UniversalConverter<C> {
 
         if trim_ascii(&data) == b"[DONE]" {
             self.buffer.clear();
-            return Some(b"data: [DONE]\n\n".to_vec());
+            if self.converter.forwards_done_marker() {
+                return Some(b"data: [DONE]\n\n".to_vec());
+            }
+            return Some(Vec::new());
         }
 
         // Forward an upstream error event that arrived without a trailing
@@ -181,6 +187,16 @@ pub trait ChatChunkConverter: Send + 'static {
     /// - Avoid calling finalize() when the converter already completed
     fn is_completed(&self) -> bool {
         false
+    }
+
+    /// Whether a raw upstream `data: [DONE]` event is forwarded verbatim.
+    ///
+    /// OpenAI Chat streams use it as the terminator. Converted Responses and
+    /// Anthropic streams must not forward it: their clients either ignore
+    /// `[DONE]` or stop reading at it before the converter's synthetic
+    /// completion event arrives.
+    fn forwards_done_marker(&self) -> bool {
+        true
     }
 
     fn finalize(&mut self) -> Vec<Self::OutputEvent> {

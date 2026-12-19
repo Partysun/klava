@@ -72,7 +72,7 @@ pub enum InputItem {
     #[serde(rename = "reasoning")]
     Reasoning {
         id: Option<String>,
-        #[serde(rename = "encrypted_content")]
+        #[serde(rename = "encrypted_content", default)]
         encrypted_content: String,
         #[serde(rename = "summary")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,7 +94,8 @@ pub enum ResponsesContentItem {
     InputText { text: String },
     #[serde(rename = "input_image")]
     InputImage {
-        detail: String, // required
+        #[serde(default)]
+        detail: String, // optional, defaults to empty when omitted
         #[serde(rename = "file_id")]
         file_id: Option<String>, // optional
         #[serde(rename = "image_url")]

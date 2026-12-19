@@ -81,12 +81,15 @@ pub enum Command {
     #[command(after_help = "Supported code agents:\n  \
                      claude    Claude Code (https://code.claude.com)\n  \
                      opencode  OpenCode Agent\n  \
-                     pi        Pi Agent (https://pi.dev)\n\n \
+                     codex     Codex Agent\n  \
+                     pi        Pi Agent (https://pi.dev)\n  \
+                     freehand  FreeHand Agent (https://github.com/microsoft/FreeHand)\n\n \
                      Examples:\n  \
                      klava launch\n  \
                      klava launch claude\n  \
                      klava launch opencode\n  \
                      klava launch pi\n  \
+                     klava launch freehand\n  \
                      klava launch claude --config")]
     Launch {
         #[arg(value_enum, help = "The code agent to launch")]

@@ -95,11 +95,9 @@ pub fn drive(
                 return;
             };
             if !current.status().is_success() {
-                let status = current.status();
+                let status = current.status().as_u16();
                 let body = current.text().await.unwrap_or_default();
-                yield Err(Error::Upstream(format!(
-                    "Upstream returned {status} after web search: {body}"
-                )));
+                yield Err(Error::UpstreamRejected { status, body });
                 return;
             }
 

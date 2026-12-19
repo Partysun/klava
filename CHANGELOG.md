@@ -1,5 +1,42 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **FreeHand is a launchable code agent.** `klava launch freehand` writes
+  FreeHand's `gateway` configuration (`$FREEHAND_HOME/config.json`), active
+  klava model and reasoning effort while preserving unrelated settings, and
+  launches `freehand` with `KLAVA_GATEWAY_KEY` exported. FreeHand routes models
+  containing `claude-` to Anthropic Messages, `gemini-` to Chat Completions and
+  the rest to Responses; all three routes work through klava, and `/model`
+  discovers klava's models via `/v1/models`.
+
+### Fixed
+
+- **Converted streams complete even when an upstream omits `finish_reason` or
+  sends `[DONE]`.** Responses and Anthropic converters now synthesize their
+  terminal `response.completed` / `message_stop` events on stream end and no
+  longer forward upstream `[DONE]` to clients that stop reading at it (such as
+  FreeHand). Responses `output_item.done` ids/arguments match the completed
+  response.
+- **Streaming parallel tool calls, thinking and usage are preserved.**
+  Anthropic/Responses converters track tool calls by upstream index (distinct
+  blocking and arguments), emit the required `input: {}` tool start and
+  thinking signature, keep `reasoning_content` aliases, and carry trailing
+  usage into the final events. Anthropic `message_start` now includes its
+  `type` field SDKs require.
+- **Responses -> Chat request translation is friendlier to providers.**
+  `developer` roles become `system`, reasoning input items are not replayed as
+  `[REASONING: ...]` text, assistant text and parallel function calls merge
+  into one assistant message, and `input_image` accepts an omitted `detail`.
+- **Upstream error status and body pass through.** A provider's HTTP status
+  (for example a `400` rejecting `stream_options`) is returned unchanged
+  instead of wrapped as `502`, letting clients apply their retry/fallback
+  logic.
+- **Interactive `klava launch` uses the selected agent.** Choosing an option
+  in the picker no longer always launches Claude Code.
+
 ## [0.3.12] - 2026-12-18
 
 ### Fixed

@@ -121,14 +121,18 @@ async fn main() -> anyhow::Result<()> {
                         .map(|a| format!("{} - {}", a.name(), a.description()))
                         .collect();
 
-                    let _selected = Select::new("Select code agent to launch:", options_strings)
-                        .without_help_message()
-                        .prompt()
-                        .map_err(|e| anyhow::anyhow!("Failed to select agent: {}", e))?;
+                    let selected =
+                        Select::new("Select code agent to launch:", options_strings.clone())
+                            .without_help_message()
+                            .prompt()
+                            .map_err(|e| anyhow::anyhow!("Failed to select agent: {}", e))?;
 
-                    // Parse back the selected agent
-                    // if selected.starts_with("claude") {
-                    CodeAgents::Claude
+                    // Map the displayed label back to the option the user picked.
+                    let index = options_strings
+                        .iter()
+                        .position(|label| label == &selected)
+                        .ok_or_else(|| anyhow::anyhow!("Unknown agent selection: {}", selected))?;
+                    options[index].clone()
                 }
             };
 
@@ -138,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
 
                 let proxy_url = format!("http://localhost:{}", current_config.port);
 
-                if let Err(e) = agent.setup(&proxy_url).await {
+                if let Err(e) = agent.setup_with_config(&proxy_url, &current_config).await {
                     return Err(Error::Internal(format!(
                         "Failed to setup {}: {}",
                         agent.name(),
@@ -222,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                 (url, Some(server_handle))
             };
 
-            if let Err(e) = agent.setup(&proxy_url).await {
+            if let Err(e) = agent.setup_with_config(&proxy_url, &current_config).await {
                 return Err(
                     Error::Internal(format!("Failed to setup {}: {}", agent.name(), e)).into(),
                 );

@@ -1,9 +1,9 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 /// Application-specific errors for klava
@@ -47,6 +47,12 @@ pub enum Error {
     #[error("upstream API error: {0}")]
     Upstream(String),
 
+    /// Upstream answered with a non-success HTTP status. Preserve that status
+    /// and body so clients can react correctly (retry hints, rate limits,
+    /// unsupported fields such as `stream_options`).
+    #[error("upstream API error (HTTP {status}): {body}")]
+    UpstreamRejected { status: u16, body: String },
+
     /// Serialization/deserialization errors
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -66,7 +72,31 @@ pub enum Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if let Error::UpstreamRejected { status, body } = self {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let (content_type, payload) = if body.trim().is_empty() {
+                (
+                    "application/json",
+                    json!({
+                        "error": {
+                            "type": "klava_error",
+                            "message": format!("upstream returned HTTP {}", status),
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if serde_json::from_str::<Value>(&body).is_ok() {
+                ("application/json", body)
+            } else {
+                ("text/plain; charset=utf-8", body)
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            return (code, headers, payload).into_response();
+        }
+
         let (status, error_message) = match self {
+            Error::UpstreamRejected { .. } => unreachable!("handled above"),
             Error::Config(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Configuration file error: {}", err),
@@ -164,6 +194,13 @@ mod tests {
             (Error::Serialization(serde_err()), StatusCode::BAD_REQUEST),
             (Error::Provider("m".into()), StatusCode::UNAUTHORIZED),
             (Error::Upstream("m".into()), StatusCode::BAD_GATEWAY),
+            (
+                Error::UpstreamRejected {
+                    status: 400,
+                    body: "{\"error\":{\"message\":\"stream_options is unsupported\"}}".into(),
+                },
+                StatusCode::BAD_REQUEST,
+            ),
             (
                 Error::Io(std::io::Error::other("io")),
                 StatusCode::INTERNAL_SERVER_ERROR,

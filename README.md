@@ -72,6 +72,7 @@ klava launch claude --provider ~deepseek/deepseek-flash-latest
 klava launch claude --effort max
 klava launch opencode
 klava launch pi
+klava launch freehand
 ```
 
 The first run has no models yet: `klava launch` (or `klava providers add`)
@@ -85,6 +86,19 @@ Harnesses see the **real model names** (`~deepseek/deepseek-flash-latest`,
 config lists them, so the model picker and the model label in the UI show what
 actually answers. A request picks the model named in its body; a name that is
 not configured falls back to the configured defaults.
+
+`klava launch freehand` writes FreeHand's gateway configuration to
+`$FREEHAND_HOME/config.json` (default `~/.freehand/config.json`) and starts
+FreeHand through klava. It sets `gateway.api_base` to the proxy's `/v1`
+endpoint, `gateway.api_key_env` to `KLAVA_GATEWAY_KEY`, the active klava model
+and klava's configured reasoning effort, while preserving unrelated FreeHand
+settings. FreeHand routes model names containing `claude-` through the
+Anthropic Messages API, `gemini-` through Chat Completions and everything else
+through the Responses API; all three are served by klava, and FreeHand's
+`/model` picker lists klava's configured models from `/v1/models`. The launcher
+exports `KLAVA_GATEWAY_KEY=klava` for FreeHand; when starting a configured
+FreeHand yourself, export that variable (or save the same dummy key with
+`freehand login --key-env KLAVA_GATEWAY_KEY`).
 
 When several `[[models]]` entries share a name they form a pool. Pick how it is
 used with `routing`:
@@ -210,6 +224,7 @@ Supported code agents:
 | `claude`   | Claude Code    | <https://code.claude.com> |
 | `opencode` | OpenCode Agent | <https://opencode.ai/>    |
 | `pi`       | Pi Agent       | <https://pi.dev>          |
+| `freehand` | FreeHand Agent | <https://github.com/microsoft/FreeHand> |
 
 ### Configuration File Location
 

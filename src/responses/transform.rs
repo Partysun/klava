@@ -40,6 +40,57 @@ fn responses_text_format_to_openai(format: &responses::ResponsesTextFormat) -> O
     }
 }
 
+/// Convert a Responses content field into the plain text an OpenAI Chat
+/// message carries. Image/file parts become placeholders (this proxy does not
+/// inline attachments on the Chat path).
+fn content_to_text(content: Option<responses::ResponsesContent>) -> String {
+    match content {
+        Some(responses::ResponsesContent::Text(text)) => text,
+        Some(responses::ResponsesContent::Array(content_array)) => content_array
+            .iter()
+            .map(|item| match item {
+                responses::ResponsesContentItem::InputText { text } => text.clone(),
+                responses::ResponsesContentItem::OutputText { text } => text.clone(),
+                responses::ResponsesContentItem::InputImage { .. } => "[IMAGE]".to_string(),
+                responses::ResponsesContentItem::InputFile { .. } => "[FILE]".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => String::new(),
+    }
+}
+
+/// Chat Completions has no `developer` role; Responses uses it for harness
+/// notes and developer instructions. Providers that reject `developer` accept
+/// the same content as a `system` message.
+fn normalize_response_role(role: String) -> String {
+    if role == "developer" {
+        "system".to_string()
+    } else {
+        role
+    }
+}
+
+fn append_assistant_text(message: &mut openai::Message, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    match &mut message.content {
+        None => message.content = Some(openai::MessageContent::Text(text.to_string())),
+        Some(openai::MessageContent::Text(existing)) => {
+            if !existing.is_empty() {
+                existing.push('\n');
+            }
+            existing.push_str(text);
+        }
+        Some(openai::MessageContent::Parts(parts)) => {
+            parts.push(openai::ContentPart::Text {
+                text: text.to_string(),
+            });
+        }
+    }
+}
+
 /// Transform Responses request to OpenAI format
 pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIRequest> {
     // Convert input items to OpenAI messages
@@ -75,32 +126,22 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
             for input_item in input_items {
                 match input_item {
                     responses::InputItem::Message { role, content } => {
-                        // Convert the content field which is Option<ResponsesContent>
-                        let content_text = match content {
-                            Some(responses::ResponsesContent::Text(text)) => text,
-                            Some(responses::ResponsesContent::Array(content_array)) => {
-                                // Convert array of content items to text representation
-                                content_array
-                                    .iter()
-                                    .map(|item| match item {
-                                        responses::ResponsesContentItem::InputText { text } => {
-                                            text.clone()
-                                        }
-                                        responses::ResponsesContentItem::OutputText { text } => {
-                                            text.clone()
-                                        }
-                                        responses::ResponsesContentItem::InputImage { .. } => {
-                                            "[IMAGE]".to_string()
-                                        }
-                                        responses::ResponsesContentItem::InputFile { .. } => {
-                                            "[FILE]".to_string()
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            }
-                            None => "".to_string(), // Empty content if none provided
-                        };
+                        let role = normalize_response_role(role);
+                        let content_text = content_to_text(content);
+
+                        // A turn's assistant text and its function calls arrive
+                        // as separate items. Chat Completions expects one
+                        // assistant message carrying both, and consecutive
+                        // assistant tool-call messages are rejected by many
+                        // providers when calls are parallel.
+                        if role == "assistant"
+                            && let Some(last) = openai_messages.last_mut()
+                            && last.role == "assistant"
+                            && last.tool_call_id.is_none()
+                        {
+                            append_assistant_text(last, &content_text);
+                            continue;
+                        }
 
                         openai_messages.push(openai::Message {
                             role,
@@ -116,43 +157,35 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
                         name,
                         arguments,
                     } => {
-                        // Convert function call to tool call in a message
-                        openai_messages.push(openai::Message {
-                            role: "assistant".to_string(),
-                            content: None,
-                            tool_calls: Some(vec![openai::ToolCall {
-                                id: call_id, // Use the provided call_id
-                                call_type: "function".to_string(),
-                                function: openai::FunctionCall { name, arguments },
-                            }]),
-                            tool_call_id: None,
-                            name: None,
-                        });
+                        let tool_call = openai::ToolCall {
+                            id: call_id,
+                            call_type: "function".to_string(),
+                            function: openai::FunctionCall { name, arguments },
+                        };
+
+                        if let Some(last) = openai_messages.last_mut()
+                            && last.role == "assistant"
+                            && last.tool_call_id.is_none()
+                        {
+                            last.tool_calls.get_or_insert_with(Vec::new).push(tool_call);
+                        } else {
+                            openai_messages.push(openai::Message {
+                                role: "assistant".to_string(),
+                                content: None,
+                                tool_calls: Some(vec![tool_call]),
+                                tool_call_id: None,
+                                name: None,
+                            });
+                        }
                     }
                     responses::InputItem::FunctionCallOutput { call_id, output } => {
                         // Add as tool message
                         let content_str = match output {
                             responses::FunctionCallOutputValue::Text(text) => text,
                             responses::FunctionCallOutputValue::Content(content_array) => {
-                                // Convert array of content items to text representation
-                                content_array
-                                    .iter()
-                                    .map(|item| match item {
-                                        responses::ResponsesContentItem::InputText { text } => {
-                                            text.clone()
-                                        }
-                                        responses::ResponsesContentItem::OutputText { text } => {
-                                            text.clone()
-                                        }
-                                        responses::ResponsesContentItem::InputImage { .. } => {
-                                            "[IMAGE]".to_string()
-                                        }
-                                        responses::ResponsesContentItem::InputFile { .. } => {
-                                            "[FILE]".to_string()
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
+                                content_to_text(Some(responses::ResponsesContent::Array(
+                                    content_array,
+                                )))
                             }
                         };
 
@@ -164,22 +197,11 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
                             name: None,
                         });
                     }
-                    responses::InputItem::Reasoning {
-                        id: _,
-                        encrypted_content,
-                        summary: _,
-                    } => {
-                        // Add reasoning content as a message
-                        openai_messages.push(openai::Message {
-                            role: "assistant".to_string(),
-                            content: Some(openai::MessageContent::Text(format!(
-                                "[REASONING: {}]",
-                                encrypted_content
-                            ))),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            name: None,
-                        });
+                    responses::InputItem::Reasoning { .. } => {
+                        // Reasoning items are opaque to OpenAI Chat upstreams
+                        // (their `encrypted_content` verifies only for the
+                        // model that produced it). Replaying them as text
+                        // pollutes the conversation, so leave them out.
                     }
                 }
             }
@@ -1127,5 +1149,71 @@ mod tests {
         assert!(out.reasoning_effort.is_none());
         assert!(out.tool_choice.is_none());
         assert!(out.extra.get("response_format").is_none());
+    }
+
+    #[test]
+    fn responses_to_openai_maps_developer_skips_reasoning_and_merges_tool_calls() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run two commands"}]},
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque-reasoning", "summary": []},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I will run both."}]},
+                {"type": "function_call", "id": "fc_1", "call_id": "call_one", "name": "bash", "arguments": "{\"command\":\"echo one\"}"},
+                {"type": "function_call", "id": "fc_2", "call_id": "call_two", "name": "bash", "arguments": "{\"command\":\"echo two\"}"},
+                {"type": "function_call_output", "call_id": "call_one", "output": "one"},
+                {"type": "function_call_output", "call_id": "call_two", "output": "two"},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "harness note"}]}
+            ]
+        }))
+        .unwrap();
+
+        let out = responses_to_openai(req).unwrap();
+        // user, assistant (text + both calls merged), tool, tool, system note
+        assert_eq!(out.messages.len(), 5);
+        assert_eq!(out.messages[0].role, "user");
+        assert_eq!(out.messages[1].role, "assistant");
+        match out.messages[1].content.as_ref() {
+            Some(openai::MessageContent::Text(text)) => {
+                assert_eq!(text, "I will run both.");
+                assert!(!text.contains("[REASONING"));
+            }
+            other => panic!("expected assistant text, got {other:?}"),
+        }
+        let calls = out.messages[1]
+            .tool_calls
+            .as_ref()
+            .expect("assistant message must carry both tool calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_one");
+        assert_eq!(calls[1].id, "call_two");
+        assert_eq!(out.messages[2].role, "tool");
+        assert_eq!(out.messages[2].tool_call_id.as_deref(), Some("call_one"));
+        assert_eq!(out.messages[3].tool_call_id.as_deref(), Some("call_two"));
+        assert_eq!(out.messages[4].role, "system");
+        match out.messages[4].content.as_ref() {
+            Some(openai::MessageContent::Text(text)) => assert_eq!(text, "harness note"),
+            other => panic!("expected system text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn responses_accepts_input_image_without_detail() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        let out = responses_to_openai(req).unwrap();
+        match out.messages[0].content.as_ref() {
+            Some(openai::MessageContent::Text(text)) => assert_eq!(text, "look [IMAGE]"),
+            other => panic!("expected text content, got {other:?}"),
+        }
     }
 }

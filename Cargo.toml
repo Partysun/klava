@@ -117,10 +117,11 @@ daemonize = "0.5"
 
 # Optional feature flags
 [features]
-default = ["qwen-code", "klava", "opencode", "codex", "pi", "decide"]
+default = ["qwen-code", "klava", "opencode", "codex", "pi", "freehand", "decide"]
 opencode = []
 codex = []
 pi = []
+freehand = []
 telemetry = []
 # The decision model (jigor / System One) that tunes web-search settings.
 # klava's search tool itself always compiles; this only gates the tuning step.

@@ -9,6 +9,9 @@ mod codex;
 #[cfg(feature = "pi")]
 mod pi;
 
+#[cfg(feature = "freehand")]
+mod freehand;
+
 pub use claude::ClaudeRunner;
 
 #[cfg(feature = "opencode")]
@@ -19,6 +22,9 @@ pub use codex::CodexRunner;
 
 #[cfg(feature = "pi")]
 pub use pi::PiRunner;
+
+#[cfg(feature = "freehand")]
+pub use freehand::FreehandRunner;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -55,6 +61,8 @@ pub enum CodeAgents {
     Codex,
     #[cfg(feature = "pi")]
     Pi,
+    #[cfg(feature = "freehand")]
+    Freehand,
 }
 
 impl CodeAgents {
@@ -67,6 +75,8 @@ impl CodeAgents {
             CodeAgents::Codex => CodexRunner::name_static(),
             #[cfg(feature = "pi")]
             CodeAgents::Pi => PiRunner::name_static(),
+            #[cfg(feature = "freehand")]
+            CodeAgents::Freehand => FreehandRunner::name_static(),
         }
     }
 
@@ -79,6 +89,8 @@ impl CodeAgents {
             CodeAgents::Codex => "Codex Agent",
             #[cfg(feature = "pi")]
             CodeAgents::Pi => "Pi Agent (https://pi.dev)",
+            #[cfg(feature = "freehand")]
+            CodeAgents::Freehand => "FreeHand Agent (https://github.com/microsoft/FreeHand)",
         }
     }
 
@@ -102,6 +114,12 @@ impl CodeAgents {
             v.push(CodeAgents::Pi);
             v
         };
+        #[cfg(feature = "freehand")]
+        let variants = {
+            let mut v = variants;
+            v.push(CodeAgents::Freehand);
+            v
+        };
         variants
     }
 
@@ -114,6 +132,8 @@ impl CodeAgents {
             CodeAgents::Codex => CodexRunner::check_installation(),
             #[cfg(feature = "pi")]
             CodeAgents::Pi => PiRunner::check_installation(),
+            #[cfg(feature = "freehand")]
+            CodeAgents::Freehand => FreehandRunner::check_installation(),
         }
     }
 
@@ -126,6 +146,8 @@ impl CodeAgents {
             CodeAgents::Codex => CodexRunner::new().run(args, proxy_url).await,
             #[cfg(feature = "pi")]
             CodeAgents::Pi => PiRunner::new().run(args, proxy_url).await,
+            #[cfg(feature = "freehand")]
+            CodeAgents::Freehand => FreehandRunner::new().run(args, proxy_url).await,
         }
     }
 
@@ -138,6 +160,27 @@ impl CodeAgents {
             CodeAgents::Codex => CodexRunner::new().setup(proxy_url).await,
             #[cfg(feature = "pi")]
             CodeAgents::Pi => PiRunner::new().setup(proxy_url).await,
+            #[cfg(feature = "freehand")]
+            CodeAgents::Freehand => FreehandRunner::new().setup(proxy_url).await,
+        }
+    }
+
+    /// Setup using the effective config of this launch (so launch-scoped
+    /// `--provider` / `--effort` overrides reach the agent's generated config
+    /// where the runner supports them).
+    pub async fn setup_with_config(
+        &self,
+        proxy_url: &str,
+        config: &crate::config::Config,
+    ) -> Result<(), anyhow::Error> {
+        match self {
+            #[cfg(feature = "freehand")]
+            CodeAgents::Freehand => {
+                FreehandRunner::new()
+                    .setup_with_config(proxy_url, config)
+                    .await
+            }
+            _ => self.setup(proxy_url).await,
         }
     }
 }

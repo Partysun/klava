@@ -653,6 +653,7 @@ const MAX_SEARCH_ROUNDS: usize = 3;
 /// [`search::stream::drive`] loop intercepts any `web_search` tool calls at the
 /// SSE level, runs the searches, and splices the follow-up rounds into the same
 /// converter so the client sees one continuous answer.
+#[allow(clippy::too_many_arguments)]
 async fn proxy_streaming_search(
     client: &Client,
     config: &Arc<Config>,
@@ -902,11 +903,9 @@ async fn proxy_with_search(
         )
         .await?;
         if !response.status().is_success() {
-            let status = response.status();
+            let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
-            return Err(Error::Upstream(format!(
-                "Upstream returned {status} after web search: {body}"
-            )));
+            return Err(Error::UpstreamRejected { status, body });
         }
     }
 }
@@ -1063,11 +1062,11 @@ async fn handle_upstream_error(response: reqwest::Response) -> Error {
         500..=599 => " - upstream provider issue: run `klava check` for diagnostics",
         _ => "",
     };
-    tracing::error!("Upstream error ({}): {}", status, error_text);
-    Error::Upstream(format!(
-        "Upstream returned {}: {}{}",
-        status, error_text, hint
-    ))
+    tracing::error!("Upstream error ({}): {}{}", status, error_text, hint);
+    Error::UpstreamRejected {
+        status: status.as_u16(),
+        body: error_text,
+    }
 }
 
 /// Build SSE response with proper headers

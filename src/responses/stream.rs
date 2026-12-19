@@ -1,6 +1,6 @@
-use crate::models::openai::{DeltaToolCall, StreamChunk};
+use crate::models::openai::{DeltaToolCall, StreamChunk, Usage};
 use crate::stream_converter::ChatChunkConverter;
-use crate::utils::openai_to_call_id;
+use crate::utils::{new_openai_tool_id, openai_to_call_id};
 use serde_json::{Value, json};
 
 /// Event produced by the stream converter
@@ -22,10 +22,35 @@ enum ConverterState {
 /// Accumulator for in-progress tool calls
 #[derive(Debug, Clone)]
 struct ToolCallAccumulator {
+    /// Tool call index from the OpenAI Chat stream. Parallel calls keep
+    /// distinct indexes, and their deltas may arrive interleaved.
+    upstream_index: usize,
+    /// Stable Responses output index assigned when the call first appears.
+    output_index: usize,
     id: String,
     name: String,
     arguments: String,
     item_id: String,
+}
+
+fn usage_to_json(usage: &Usage) -> Value {
+    let cached_tokens = usage
+        .prompt_tokens_details
+        .as_ref()
+        .map(|d| d.cached_tokens)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .completion_tokens_details
+        .as_ref()
+        .map(|d| d.reasoning_tokens)
+        .unwrap_or(0);
+    json!({
+        "input_tokens": usage.prompt_tokens,
+        "output_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+        "input_tokens_details": { "cached_tokens": cached_tokens },
+        "output_tokens_details": { "reasoning_tokens": reasoning_tokens }
+    })
 }
 
 /// Converts OpenAI ChatCompletion SSE chunks into Responses API SSE events.
@@ -48,6 +73,11 @@ pub struct ResponsesStreamConverter {
     text_acc: String,
     reasoning_acc: String,
     tool_calls: Vec<ToolCallAccumulator>,
+    /// Every completed output item, in output_index order. `response.completed`
+    /// returns exactly the items already sent via `response.output_item.done`
+    /// (same ids and arguments), as FreeHand and Codex assemble the final
+    /// response from those done items.
+    done_items: Vec<Value>,
 
     // Indexing
     output_idx: usize,
@@ -69,6 +99,8 @@ pub struct ResponsesStreamConverter {
     //   events if not guarded. Also protects against vLLM sending multiple
     //   chunks with finish_reason set.
     completed: bool,
+    /// Last usage seen on any chunk (including a trailing usage-only chunk).
+    last_usage: Option<Usage>,
 }
 
 impl ResponsesStreamConverter {
@@ -86,11 +118,13 @@ impl ResponsesStreamConverter {
             text_acc: String::new(),
             reasoning_acc: String::new(),
             tool_calls: Vec::new(),
+            done_items: Vec::new(),
             output_idx: 0,
             content_idx: 0,
             content_started: false,
             tool_calls_sent: false,
             completed: false,
+            last_usage: None,
         }
     }
 
@@ -159,6 +193,8 @@ impl ResponsesStreamConverter {
             self.state = ConverterState::Reasoning {
                 item_id: item_id.clone(),
             };
+            // Each reasoning phase is its own output item.
+            self.reasoning_acc.clear();
 
             events.push(self.create_event(
                 "response.output_item.added",
@@ -167,6 +203,7 @@ impl ResponsesStreamConverter {
                     "item": {
                         "id": &item_id,
                         "type": "reasoning",
+                        "status": "in_progress",
                         "summary": []
                     }
                 }),
@@ -239,18 +276,21 @@ impl ResponsesStreamConverter {
             }),
         ));
 
+        let item = json!({
+            "id": &item_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{ "type": "summary_text", "text": &self.reasoning_acc }],
+            "encrypted_content": &self.reasoning_acc
+        });
         events.push(self.create_event(
             "response.output_item.done",
             json!({
                 "output_index": self.output_idx,
-                "item": {
-                    "id": &item_id,
-                    "type": "reasoning",
-                    "summary": [{ "type": "summary_text", "text": &self.reasoning_acc }],
-                    "encrypted_content": &self.reasoning_acc
-                }
+                "item": item.clone()
             }),
         ));
+        self.done_items.push(item);
 
         self.output_idx += 1;
         events
@@ -346,24 +386,26 @@ impl ResponsesStreamConverter {
             }),
         ));
 
+        let item = json!({
+            "id": &self.item_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": &self.text_acc,
+                "annotations": [],
+                "logprobs": []
+            }]
+        });
         events.push(self.create_event(
             "response.output_item.done",
             json!({
                 "output_index": self.output_idx,
-                "item": {
-                    "id": &self.item_id,
-                    "type": "message",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{
-                        "type": "output_text",
-                        "text": &self.text_acc,
-                        "annotations": [],
-                        "logprobs": []
-                    }]
-                }
+                "item": item.clone()
             }),
         ));
+        self.done_items.push(item);
 
         self.output_idx += 1;
         // Reset so subsequent finish_content() calls (from tool call chunks,
@@ -376,28 +418,51 @@ impl ResponsesStreamConverter {
     // Phase: Tool calls
     // -----------------------------------------------------------------------
 
-    fn process_tool_call_delta(
-        &mut self,
-        idx: usize,
-        tc: &DeltaToolCall,
-    ) -> Vec<ResponsesStreamEvent> {
+    fn process_tool_call_delta(&mut self, tc: &DeltaToolCall) -> Vec<ResponsesStreamEvent> {
         let mut events = Vec::new();
 
-        // New tool call starting (has id)
-        if tc.id.is_some() {
-            let item_id = format!("fc_{}", uuid::Uuid::new_v4().as_simple());
+        let incoming_id = tc
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(openai_to_call_id);
+        let incoming_name = tc
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let incoming_args = tc
+            .function
+            .as_ref()
+            .and_then(|f| f.arguments.as_deref())
+            .filter(|args| !args.is_empty())
+            .map(str::to_string);
+
+        // Track by the upstream `index`: parallel tool calls keep distinct
+        // indexes and their deltas can arrive interleaved in any order.
+        let pos = if let Some(pos) = self
+            .tool_calls
+            .iter()
+            .position(|call| call.upstream_index == tc.index)
+        {
+            pos
+        } else {
+            if incoming_id.is_none() && incoming_name.is_none() && incoming_args.is_none() {
+                return events;
+            }
             // Upstream vLLM/CloudRu/Qwen emit `chatcmpl-tool-…` ids; the
-            // Responses API expects `call_…`, so normalize here. Codex echoes
-            // this id back as function_call_output.call_id and upstream
-            // providers accept any opaque string, so no reverse rewrite needed.
-            let call_id = openai_to_call_id(tc.id.as_deref().unwrap());
-            let name = tc
-                .function
-                .as_ref()
-                .and_then(|f| f.name.clone())
-                .unwrap_or_default();
+            // Responses API expects `call_…`, so normalize here. Codex and
+            // FreeHand echo this id back as function_call_output.call_id and
+            // upstream providers accept any opaque string.
+            let call_id = incoming_id.clone().unwrap_or_else(new_openai_tool_id);
+            let name = incoming_name.clone().unwrap_or_default();
+            let item_id = format!("fc_{}", uuid::Uuid::new_v4().as_simple());
+            let output_index = self.output_idx + self.tool_calls.len();
 
             self.tool_calls.push(ToolCallAccumulator {
+                upstream_index: tc.index,
+                output_index,
                 id: call_id.clone(),
                 name: name.clone(),
                 arguments: String::new(),
@@ -407,7 +472,7 @@ impl ResponsesStreamConverter {
             events.push(self.create_event(
                 "response.output_item.added",
                 json!({
-                    "output_index": self.output_idx + self.tool_calls.len() - 1,
+                    "output_index": output_index,
                     "item": {
                         "id": item_id,
                         "type": "function_call",
@@ -418,32 +483,36 @@ impl ResponsesStreamConverter {
                     }
                 }),
             ));
+            self.tool_calls.len() - 1
+        };
+
+        // Some providers split a call's header across chunks: fill in a late
+        // name/id without opening a second block.
+        {
+            let call = &mut self.tool_calls[pos];
+            if call.name.is_empty()
+                && let Some(name) = incoming_name
+            {
+                call.name = name;
+            }
+            if let Some(id) = incoming_id {
+                call.id = id;
+            }
         }
 
-        // Accumulate arguments (with duplicate detection for vLLM/CloudRu)
-        if let Some(ref args) = tc.function.as_ref().and_then(|f| f.arguments.as_ref()) {
-            // Skip empty arguments
-            if args.is_empty() {
-                let _ = idx;
-                return events;
-            }
-
-            // Pre-compute values before mutating to avoid borrow conflicts
-            let tc_count = self.tool_calls.len();
-            let output_index = self.output_idx + tc_count - 1;
-
-            // Determine what delta to emit (if any) and how to update the accumulator
+        if let Some(args) = incoming_args {
+            // Determine what delta to emit (duplicate detection for vLLM/CloudRu).
             let delta_to_emit: Option<String> = {
-                let last = self.tool_calls.last().unwrap();
-                let is_complete_json = serde_json::from_str::<serde_json::Value>(args).is_ok();
+                let call = &self.tool_calls[pos];
+                let is_complete_json = serde_json::from_str::<serde_json::Value>(&args).is_ok();
 
                 if is_complete_json {
-                    if last.arguments.is_empty() {
+                    if call.arguments.is_empty() {
                         // Case A: Nothing buffered yet — accept full object as first chunk
-                        Some(args.to_string())
-                    } else if args.starts_with(&last.arguments) {
+                        Some(args.clone())
+                    } else if args.starts_with(&call.arguments) {
                         // Case B: Continuation/completion — emit only the missing suffix
-                        let missing = &args[last.arguments.len()..];
+                        let missing = &args[call.arguments.len()..];
                         if missing.is_empty() {
                             None // True duplicate, skip
                         } else {
@@ -455,14 +524,16 @@ impl ResponsesStreamConverter {
                     }
                 } else {
                     // Fragment (not a full object) — always accept
-                    Some(args.to_string())
+                    Some(args)
                 }
             };
 
             if let Some(delta) = delta_to_emit {
-                let last = self.tool_calls.last_mut().unwrap();
-                let item_id = last.item_id.clone();
-                last.arguments.push_str(&delta);
+                let (item_id, output_index) = {
+                    let call = &mut self.tool_calls[pos];
+                    call.arguments.push_str(&delta);
+                    (call.item_id.clone(), call.output_index)
+                };
 
                 events.push(self.create_event(
                     "response.function_call_arguments.delta",
@@ -475,101 +546,77 @@ impl ResponsesStreamConverter {
             }
         }
 
-        let _ = idx;
         events
     }
 
     fn finish_tool_calls(&mut self) -> Vec<ResponsesStreamEvent> {
         let mut events = Vec::new();
+        let calls = std::mem::take(&mut self.tool_calls);
+        let count = calls.len();
 
-        // Repair incomplete JSON arguments (vLLM/CloudRu sometimes sends
-        // tool call args without a closing brace).
-        // Collect repair events in a separate pass to avoid borrow conflicts.
-        let repair_events: Vec<(String, usize)> = self
-            .tool_calls
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, tc)| {
-                if tc.arguments.is_empty() {
-                    return None;
-                }
-                if serde_json::from_str::<serde_json::Value>(&tc.arguments).is_ok() {
-                    return None; // Already valid
-                }
-                let potential_fix = format!("{} }}", tc.arguments.trim_end());
+        for mut call in calls {
+            // Repair incomplete JSON arguments (vLLM/CloudRu sometimes sends
+            // tool call args without a closing brace).
+            if !call.arguments.is_empty()
+                && serde_json::from_str::<serde_json::Value>(&call.arguments).is_err()
+            {
+                let potential_fix = format!("{} }}", call.arguments.trim_end());
                 if serde_json::from_str::<serde_json::Value>(&potential_fix).is_ok() {
-                    tc.arguments.push('}');
-                    Some((tc.item_id.clone(), i))
-                } else {
-                    None
+                    call.arguments.push('}');
+                    events.push(self.create_event(
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "item_id": &call.item_id,
+                            "output_index": call.output_index,
+                            "delta": "}"
+                        }),
+                    ));
                 }
-            })
-            .collect();
+            }
 
-        for (item_id, i) in repair_events {
-            let output_index = self.output_idx + i;
-            events.push(self.create_event(
-                "response.function_call_arguments.delta",
-                json!({
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "delta": "}"
-                }),
-            ));
-        }
-
-        // Snapshot tool call data to avoid borrow conflict with create_event
-        let items: Vec<_> = self
-            .tool_calls
-            .iter()
-            .enumerate()
-            .map(|(i, tc)| {
-                (
-                    i,
-                    tc.item_id.clone(),
-                    tc.id.clone(),
-                    tc.name.clone(),
-                    tc.arguments.clone(),
-                )
-            })
-            .collect();
-
-        for (i, item_id, id, name, arguments) in &items {
             events.push(self.create_event(
                 "response.function_call_arguments.done",
                 json!({
-                    "item_id": item_id,
-                    "output_index": self.output_idx + i,
-                    "arguments": arguments
+                    "item_id": &call.item_id,
+                    "output_index": call.output_index,
+                    "arguments": &call.arguments
                 }),
             ));
 
+            let item = json!({
+                "id": &call.item_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": &call.id,
+                "name": &call.name,
+                "arguments": &call.arguments
+            });
             events.push(self.create_event(
                 "response.output_item.done",
                 json!({
-                    "output_index": self.output_idx + i,
-                    "item": {
-                        "id": item_id,
-                        "type": "function_call",
-                        "status": "completed",
-                        "call_id": id,
-                        "name": name,
-                        "arguments": arguments
-                    }
+                    "output_index": call.output_index,
+                    "item": item.clone()
                 }),
             ));
+            self.done_items.push(item);
         }
 
-        if !self.tool_calls.is_empty() {
-            self.output_idx += self.tool_calls.len();
-        }
-
+        self.output_idx += count;
         events
     }
 
     // -----------------------------------------------------------------------
     // Completion
     // -----------------------------------------------------------------------
+
+    fn completion_event(&mut self, usage: Option<Usage>) -> ResponsesStreamEvent {
+        let usage = usage.as_ref().map(usage_to_json);
+        // The completed response lists exactly the items already sent through
+        // `response.output_item.done` (same ids, order and repaired arguments).
+        let mut response = self.build_response("completed", self.done_items.clone(), usage);
+        response["completed_at"] = json!(chrono::Utc::now().timestamp());
+        self.create_event("response.completed", json!({ "response": response }))
+    }
 
     fn process_completion(&mut self, chunk: &StreamChunk) -> Vec<ResponsesStreamEvent> {
         if self.completed {
@@ -584,60 +631,8 @@ impl ResponsesStreamConverter {
         events.extend(self.finish_content());
         events.extend(self.finish_tool_calls());
 
-        // Build final output array
-        let mut output = Vec::new();
-
-        if !self.reasoning_acc.is_empty() {
-            output.push(json!({
-                "id": format!("rs_{}", uuid::Uuid::new_v4().as_simple()),
-                "type": "reasoning",
-                "summary": [{ "type": "summary_text", "text": &self.reasoning_acc }],
-                "encrypted_content": &self.reasoning_acc
-            }));
-        }
-
-        if !self.text_acc.is_empty() {
-            output.push(json!({
-                "id": &self.item_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": &self.text_acc,
-                    "annotations": [],
-                    "logprobs": []
-                }]
-            }));
-        }
-
-        if !self.tool_calls.is_empty() {
-            for tc in &self.tool_calls {
-                output.push(json!({
-                    "id": &tc.item_id,
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": &tc.id,
-                    "name": &tc.name,
-                    "arguments": &tc.arguments
-                }));
-            }
-        }
-
-        let usage = chunk.usage.as_ref().map(|u| {
-            json!({
-                "input_tokens": u.prompt_tokens,
-                "output_tokens": u.completion_tokens,
-                "total_tokens": u.total_tokens,
-                "input_tokens_details": { "cached_tokens": 0 },
-                "output_tokens_details": { "reasoning_tokens": 0 }
-            })
-        });
-
-        let mut response = self.build_response("completed", output, usage);
-        response["completed_at"] = json!(chrono::Utc::now().timestamp());
-
-        events.push(self.create_event("response.completed", json!({ "response": response })));
+        let usage = chunk.usage.clone().or_else(|| self.last_usage.clone());
+        events.push(self.completion_event(usage));
 
         events
     }
@@ -650,7 +645,20 @@ impl ChatChunkConverter for ResponsesStreamConverter {
         self.completed
     }
 
+    fn forwards_done_marker(&self) -> bool {
+        false
+    }
+
     fn process(&mut self, chunk: &StreamChunk) -> Vec<ResponsesStreamEvent> {
+        // Usage can arrive on its own trailing chunk after finish_reason; keep
+        // it for finalize() even though no more content may be emitted.
+        if let Some(usage) = &chunk.usage {
+            self.last_usage = Some(usage.clone());
+        }
+        if self.completed {
+            return Vec::new();
+        }
+
         let mut events = Vec::new();
 
         // Initialize on first chunk
@@ -683,14 +691,13 @@ impl ChatChunkConverter for ResponsesStreamConverter {
 
             // 3. Tool calls
             if let Some(ref tool_calls) = delta.tool_calls {
-                for (i, tc) in tool_calls.iter().enumerate() {
+                if !tool_calls.is_empty() {
                     // Finish reasoning/content first (only once)
-                    if i == 0 {
-                        events.extend(self.finish_reasoning());
-                        events.extend(self.finish_content());
-                    }
-
-                    events.extend(self.process_tool_call_delta(i, tc));
+                    events.extend(self.finish_reasoning());
+                    events.extend(self.finish_content());
+                }
+                for tc in tool_calls {
+                    events.extend(self.process_tool_call_delta(tc));
                 }
                 self.tool_calls_sent = true;
             }
@@ -711,12 +718,22 @@ impl ChatChunkConverter for ResponsesStreamConverter {
     }
 
     fn finalize(&mut self) -> Vec<ResponsesStreamEvent> {
+        if self.completed {
+            return Vec::new();
+        }
+        self.completed = true;
+
         let mut events = Vec::new();
 
         // Safety net: close any open phases
         events.extend(self.finish_reasoning());
         events.extend(self.finish_content());
         events.extend(self.finish_tool_calls());
+
+        // Some OpenAI-compatible upstreams end the SSE stream without a
+        // finish_reason chunk. FreeHand requires response.completed and raises
+        // StreamInterrupted otherwise, so synthesize the completion here.
+        events.push(self.completion_event(self.last_usage.clone()));
 
         events
     }
@@ -1479,5 +1496,231 @@ mod tests {
             .find(|o| o["type"] == "function_call")
             .unwrap();
         assert_eq!(fc["call_id"].as_str(), Some("call_b8ce01f013736044"));
+    }
+
+    #[test]
+    fn test_parallel_tool_calls_interleaved_by_upstream_index() {
+        let mut conv = ResponsesStreamConverter::new("resp_123", "msg_456", "gpt-4");
+
+        conv.process(&make_chunk(
+            "c",
+            Delta {
+                role: Some("assistant".to_string()),
+                content: Some("Running both.".to_string()),
+                tool_calls: Some(vec![
+                    DeltaToolCall {
+                        index: 0,
+                        id: Some("chatcmpl-tool-a".to_string()),
+                        call_type: Some("function".to_string()),
+                        function: Some(DeltaFunctionCall {
+                            name: Some("bash".to_string()),
+                            arguments: Some(r#"{"command":"echo one","#.to_string()),
+                        }),
+                    },
+                    DeltaToolCall {
+                        index: 1,
+                        id: Some("chatcmpl-tool-b".to_string()),
+                        call_type: Some("function".to_string()),
+                        function: Some(DeltaFunctionCall {
+                            name: Some("bash".to_string()),
+                            arguments: Some(r#"{"command":"echo two","#.to_string()),
+                        }),
+                    },
+                ]),
+                reasoning: None,
+            },
+            None,
+            None,
+        ));
+
+        conv.process(&make_chunk(
+            "c",
+            Delta {
+                role: None,
+                content: None,
+                tool_calls: Some(vec![
+                    DeltaToolCall {
+                        index: 0,
+                        id: None,
+                        call_type: None,
+                        function: Some(DeltaFunctionCall {
+                            name: None,
+                            arguments: Some(r#""description":"one"}"#.to_string()),
+                        }),
+                    },
+                    DeltaToolCall {
+                        index: 1,
+                        id: None,
+                        call_type: None,
+                        function: Some(DeltaFunctionCall {
+                            name: None,
+                            arguments: Some(r#""description":"two"}"#.to_string()),
+                        }),
+                    },
+                ]),
+                reasoning: None,
+            },
+            None,
+            None,
+        ));
+
+        let events = conv.process(&make_chunk(
+            "c",
+            Delta::default(),
+            Some("tool_calls".to_string()),
+            None,
+        ));
+        let completed = events
+            .iter()
+            .find(|e| e.event == "response.completed")
+            .expect("response.completed");
+        let output = completed.data["response"]["output"].as_array().unwrap();
+        let calls: Vec<&Value> = output
+            .iter()
+            .filter(|o| o["type"] == "function_call")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["call_id"], json!("call_a"));
+        assert_eq!(calls[1]["call_id"], json!("call_b"));
+        let a: Value = serde_json::from_str(calls[0]["arguments"].as_str().unwrap()).unwrap();
+        let b: Value = serde_json::from_str(calls[1]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a, json!({"command": "echo one", "description": "one"}));
+        assert_eq!(b, json!({"command": "echo two", "description": "two"}));
+    }
+
+    #[test]
+    fn test_finalize_emits_completion_and_done_item_ids_match() {
+        let mut conv = ResponsesStreamConverter::new("resp_123", "msg_456", "gpt-4");
+        let mut events = Vec::new();
+
+        events.extend(conv.process(&make_chunk(
+            "c",
+            Delta {
+                role: None,
+                content: None,
+                tool_calls: None,
+                reasoning: Some("thinking".to_string()),
+            },
+            None,
+            None,
+        )));
+        events.extend(conv.process(&make_chunk(
+            "c",
+            Delta {
+                role: None,
+                content: Some("hello".to_string()),
+                tool_calls: None,
+                reasoning: None,
+            },
+            None,
+            None,
+        )));
+        events.extend(conv.process(&make_chunk(
+            "c",
+            Delta {
+                role: None,
+                content: None,
+                tool_calls: Some(vec![DeltaToolCall {
+                    index: 0,
+                    id: Some("call_abc".to_string()),
+                    call_type: Some("function".to_string()),
+                    function: Some(DeltaFunctionCall {
+                        name: Some("bash".to_string()),
+                        arguments: Some(r#"{"command":"ls"}"#.to_string()),
+                    }),
+                }]),
+                reasoning: None,
+            },
+            None,
+            None,
+        )));
+
+        // A trailing usage-only chunk (no choices) must feed the final response.
+        let usage_chunk = StreamChunk {
+            id: "c".to_string(),
+            object: "chat.completion.chunk".to_string(),
+            created: 0,
+            model: "gpt-4".to_string(),
+            choices: vec![],
+            usage: Some(Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                prompt_tokens_details: Some(PromptTokensDetails {
+                    cached_tokens: 4,
+                    ..Default::default()
+                }),
+                completion_tokens_details: Some(CompletionTokensDetails {
+                    reasoning_tokens: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        assert!(conv.process(&usage_chunk).is_empty());
+
+        events.extend(conv.finalize());
+
+        let done_items: Vec<Value> = events
+            .iter()
+            .filter(|e| e.event == "response.output_item.done")
+            .map(|e| e.data["item"].clone())
+            .collect();
+        assert_eq!(done_items.len(), 3);
+        let completed = events
+            .iter()
+            .find(|e| e.event == "response.completed")
+            .expect("finalize must emit response.completed");
+        let output = completed.data["response"]["output"].as_array().unwrap();
+        assert_eq!(output, &done_items);
+        assert_eq!(
+            completed.data["response"]["usage"]["input_tokens"],
+            json!(10)
+        );
+        assert_eq!(
+            completed.data["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            json!(4)
+        );
+        assert_eq!(
+            completed.data["response"]["usage"]["output_tokens_details"]["reasoning_tokens"],
+            json!(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_responses_converter_swallows_done_and_completes_on_finalize() {
+        use crate::stream_converter::UniversalConverter;
+        use bytes::Bytes;
+        use tokio_stream::StreamExt;
+
+        let content = make_chunk(
+            "c",
+            Delta {
+                role: Some("assistant".to_string()),
+                content: Some("hi".to_string()),
+                tool_calls: None,
+                reasoning: None,
+            },
+            None,
+            None,
+        );
+        let stream = tokio_stream::iter(vec![
+            Ok::<Bytes, crate::error::Error>(Bytes::from(format!(
+                "data: {}\n\n",
+                serde_json::to_string(&content).unwrap()
+            ))),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ]);
+        let converter = super::ResponsesStreamConverter::new("resp_1", "msg_1", "m");
+        let out: Vec<_> = UniversalConverter::new(converter)
+            .convert(stream)
+            .collect()
+            .await;
+        let text: String = out
+            .into_iter()
+            .map(|r| String::from_utf8_lossy(&r.unwrap()).to_string())
+            .collect();
+        assert!(!text.contains("[DONE]"), "got: {text}");
+        assert!(text.contains("response.completed"), "got: {text}");
     }
 }
