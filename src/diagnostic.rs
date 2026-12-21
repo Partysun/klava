@@ -231,6 +231,7 @@ pub async fn test_provider(
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             },
             openai::Message {
                 role: "user".to_string(),
@@ -238,6 +239,7 @@ pub async fn test_provider(
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             },
         ],
         // Keep a headroom budget: thinking models (OpenRouter/DeepSeek/Qwen)

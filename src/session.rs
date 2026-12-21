@@ -5,72 +5,28 @@
 //! `/messages`. Coding agents already send accepted session headers; this
 //! module extracts them from an incoming request, or derives a deterministic
 //! id from the conversation's first user message when the client sends none.
+//!
+//! Wire rules and derivation live in the shared `klava-wire` crate; this file
+//! keeps the CLI-specific routing header insertion and typed-request anchor.
 
 use axum::http::HeaderMap;
-use serde_json::Value;
 
 use crate::models::openai::OpenAIRequest;
 use crate::providers::Model;
+use klava_wire::session;
 
-/// Header name as CommandCode documents it.
-pub const HEADER: &str = "CommandCode-Session-Id";
-/// Lowercase header name for `HeaderMap::insert`.
-pub const HEADER_LOWER: &str = "commandcode-session-id";
-
-/// Accepted session headers, in CommandCode's precedence order.
-const ACCEPTED: &[&str] = &[
-    HEADER_LOWER,
-    "x-claude-code-session-id",
-    "session-id",
-    "session_id",
-    "x-session-affinity",
-    "x-deepseek-harness-session-id",
-    "agent-session-id",
-    "x-session-id",
-];
-
-const MAX_LEN: usize = 256;
-
-/// Keep only values CommandCode accepts: 1-256 printable ASCII characters,
-/// not the stringified `null`/`undefined` common in broken clients.
-fn valid(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty()
-        || value.len() > MAX_LEN
-        || value.eq_ignore_ascii_case("null")
-        || value.eq_ignore_ascii_case("undefined")
-        || !value.bytes().all(|b| (0x20..=0x7e).contains(&b))
-    {
-        return None;
-    }
-    Some(value.to_string())
-}
+pub use klava_wire::session::{HEADER, HEADER_LOWER, valid};
 
 /// First valid session id supplied by the client through a CommandCode
 /// accepted header.
 pub fn from_headers(headers: &HeaderMap) -> Option<String> {
-    for name in ACCEPTED {
-        let Some(raw) = headers.get(*name).and_then(|v| v.to_str().ok()) else {
-            continue;
-        };
-        if let Some(clean) = valid(raw) {
-            return Some(clean);
-        }
-    }
-    None
+    session::from_headers(headers)
 }
 
 /// Stable 128-bit FNV-1a id. Free of optional hash dependencies so the
 /// no-default-features build keeps working.
 fn stable_id(seed: &str) -> String {
-    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013b;
-    let mut hash = OFFSET;
-    for byte in seed.as_bytes() {
-        hash ^= u128::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    format!("klava-{hash:032x}")
+    session::fnv_id(seed)
 }
 
 /// Deterministic printable session id for a text seed.
@@ -81,22 +37,11 @@ pub fn derive_from_text(context: &str) -> String {
 /// Stable conversation anchor: the first user turn. Later turns and system
 /// prompt changes leave it unchanged.
 fn request_anchor(req: &OpenAIRequest) -> String {
-    let message = req
-        .messages
-        .iter()
-        .find(|m| m.role == "user")
-        .or_else(|| req.messages.first());
-    match message {
-        Some(message) => match serde_json::to_value(message) {
-            Ok(Value::Object(obj)) => match obj.get("content") {
-                Some(content) => content.to_string(),
-                None => Value::Object(obj).to_string(),
-            },
-            Ok(other) => other.to_string(),
-            Err(_) => format!("role:{}", message.role),
-        },
-        None => format!("model:{}", req.model),
-    }
+    serde_json::to_value(req)
+        .ok()
+        .as_ref()
+        .and_then(session::anchor_from_body)
+        .unwrap_or_else(|| format!("model:{}", req.model))
 }
 
 /// Derive a deterministic session id for one OpenAI-shaped request.
@@ -129,6 +74,7 @@ mod tests {
     use super::*;
     use crate::models::openai::{Message, MessageContent};
     use crate::providers::Type as ProviderType;
+    use serde_json::Value;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -147,6 +93,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             }],
             max_tokens: None,
             temperature: None,
@@ -202,6 +149,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             },
         );
         let mut later = first.clone();
@@ -211,6 +159,7 @@ mod tests {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            extra: Default::default(),
         });
         let a = derive_from_request(&first);
         let b = derive_from_request(&later);

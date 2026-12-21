@@ -79,6 +79,7 @@ pub fn build_request(query: &str, model: &str, settings: &SearchSettings) -> ope
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            extra: Default::default(),
         }],
         max_tokens: None,
         temperature: None,

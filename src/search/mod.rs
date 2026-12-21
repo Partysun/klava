@@ -254,6 +254,7 @@ pub fn append_search_results(req: &mut openai::OpenAIRequest, results: &[(Search
         tool_calls: Some(tool_calls),
         tool_call_id: None,
         name: None,
+        extra: Default::default(),
     });
 
     for (call, result) in results {
@@ -263,6 +264,7 @@ pub fn append_search_results(req: &mut openai::OpenAIRequest, results: &[(Search
             tool_calls: None,
             tool_call_id: Some(call.id.clone()),
             name: None,
+            extra: Default::default(),
         });
     }
 }
@@ -298,7 +300,7 @@ pub fn user_context(req: &openai::OpenAIRequest) -> Option<String> {
             .iter()
             .filter_map(|part| match part {
                 openai::ContentPart::Text { text } => Some(text.as_str()),
-                openai::ContentPart::ImageUrl { .. } => None,
+                openai::ContentPart::ImageUrl { .. } | openai::ContentPart::Other(_) => None,
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -874,6 +876,7 @@ mod tests {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    extra: Default::default(),
                 },
                 openai::Message {
                     role: "assistant".to_string(),
@@ -881,6 +884,7 @@ mod tests {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    extra: Default::default(),
                 },
                 openai::Message {
                     role: "user".to_string(),
@@ -892,6 +896,7 @@ mod tests {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    extra: Default::default(),
                 },
             ],
             max_tokens: None,

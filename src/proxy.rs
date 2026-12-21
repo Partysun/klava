@@ -1,5 +1,5 @@
 use crate::anthropic::AnthropicStreamConverter;
-use crate::anthropic::transform::{anthropic_to_openai, openai_to_anthropic};
+use crate::anthropic::transform::{anthropic_to_openai_with_options, openai_to_anthropic};
 use crate::config::Config;
 use crate::effort::{EffortPolicy, EffortRequest};
 use crate::error::{Error, Result};
@@ -164,10 +164,16 @@ pub async fn proxy_anthropic(
     );
     let is_streaming = anthropic_req.stream.unwrap_or(false);
 
-    // Run hooks on the original Anthropic request
-    let data: Value = serde_json::to_value(&anthropic_req)?;
-    let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
-    let anthropic_req: anthropic::AnthropicRequest = serde_json::from_value(data)?;
+    // Run hooks on the original Anthropic request. The default chain only
+    // has a TRACE logging hook here, so skip the Value round-trip when it
+    // would not emit anything.
+    let anthropic_req = if hook_chain.runs_hooks(HookStage::RequestReceived) {
+        let data: Value = serde_json::to_value(&anthropic_req)?;
+        let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
+        serde_json::from_value(data)?
+    } else {
+        anthropic_req
+    };
 
     if config.verbose {
         tracing::trace!(
@@ -203,8 +209,15 @@ pub async fn proxy_anthropic(
     // Claude Code's real effort knob is `output_config.effort`; read it off the
     // original body, before the transform consumes it.
     let effort = EffortRequest::from_anthropic(&anthropic_req);
-    let openai_req = anthropic_to_openai(anthropic_req, None, None)?;
-    let route = ModelRoute::new(&config, &openai_req.model, is_reasoning)?;
+    // Resolve the route before the transform so provider capabilities like
+    // `supports_cache_control` can shape the converted payload.
+    let route = ModelRoute::new(&config, &anthropic_req.model, is_reasoning)?;
+    let openai_req = anthropic_to_openai_with_options(
+        anthropic_req,
+        None,
+        None,
+        route.entry.supports_cache_control,
+    )?;
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
     tracing::debug!(
@@ -326,10 +339,15 @@ pub async fn proxy_openai(
     );
     let is_streaming = openai_req.stream.unwrap_or(false);
 
-    // Run hooks on the request
-    let data: Value = serde_json::to_value(&openai_req)?;
-    let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
-    let openai_req: openai::OpenAIRequest = serde_json::from_value(data)?;
+    // Run hooks on the request (skip the Value round-trip when the only
+    // hook is disabled TRACE logging).
+    let openai_req = if hook_chain.runs_hooks(HookStage::RequestReceived) {
+        let data: Value = serde_json::to_value(&openai_req)?;
+        let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
+        serde_json::from_value(data)?
+    } else {
+        openai_req
+    };
 
     // Route on the model the client sent; unknown names fall back to the
     // configured defaults (see `Config::resolve_request_model`).
@@ -1133,9 +1151,10 @@ async fn handle_non_streaming_openai(
     config: &Config,
     route: &ModelRoute,
 ) -> Result<Response> {
-    let openai_resp: openai::OpenAIResponse = response.json().await?;
-
-    let data: Value = route.restore(serde_json::to_value(openai_resp)?);
+    // Keep the upstream JSON intact: parsing through OpenAIResponse would drop
+    // new response fields (`refusal`, `audio`, annotations, logprobs, ...).
+    let value: Value = response.json().await?;
+    let data: Value = route.restore(value);
     let resp = hook_chain.execute(HookStage::BeforeResponse, data, config)?;
     Ok(Json(resp).into_response())
 }
@@ -1149,7 +1168,7 @@ async fn handle_streaming_openai(
     let route = route.clone();
     let upstream =
         stream.map(move |result| result.map(|b| route.restore_sse(b)).map_err(Error::Http));
-    let stream = openai_passthrough(Box::pin(upstream));
+    let stream = crate::openai_stream::openai_raw_passthrough(Box::pin(upstream));
 
     Ok(build_sse_response(stream))
 }
@@ -1195,10 +1214,15 @@ pub async fn proxy_responses(
     );
     let is_streaming = responses_req.stream.unwrap_or(false);
 
-    // Run hooks on the original Responses request
-    let data: Value = serde_json::to_value(&responses_req)?;
-    let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
-    let responses_req: crate::models::responses::ResponsesRequest = serde_json::from_value(data)?;
+    // Run hooks on the original Responses request (skip the Value round-trip
+    // when only disabled TRACE logging is registered for this stage).
+    let responses_req = if hook_chain.runs_hooks(HookStage::RequestReceived) {
+        let data: Value = serde_json::to_value(&responses_req)?;
+        let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
+        serde_json::from_value(data)?
+    } else {
+        responses_req
+    };
 
     if config.verbose {
         tracing::trace!(

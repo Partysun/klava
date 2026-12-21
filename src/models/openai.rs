@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, json};
 
 /// Reasoning effort level for reasoning models.
 ///
@@ -114,6 +114,11 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Unknown message-level fields from newer OpenAI/provider APIs
+    /// (`cache_control`, `reasoning_content` replay, `audio`, ...): kept
+    /// verbatim instead of being dropped on re-serialization.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,13 +128,54 @@ pub enum MessageContent {
     Parts(Vec<ContentPart>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone)]
 pub enum ContentPart {
-    #[serde(rename = "text")]
     Text { text: String },
-    #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrl },
+    /// Any other OpenAI content part (`input_audio`, `file`, ...). Kept
+    /// verbatim so new provider content types survive the proxy instead of
+    /// failing deserialization or being dropped.
+    Other(Value),
+}
+
+impl Serialize for ContentPart {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ContentPart::Text { text } => json!({"type": "text", "text": text}).serialize(serializer),
+            ContentPart::ImageUrl { image_url } => json!({
+                "type": "image_url",
+                "image_url": { "url": image_url.url }
+            })
+            .serialize(serializer),
+            ContentPart::Other(v) => v.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentPart {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
+        match v.get("type").and_then(Value::as_str) {
+            Some("text") => Ok(ContentPart::Text {
+                text: v
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            }),
+            Some("image_url") => Ok(ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: v
+                        .get("image_url")
+                        .and_then(|i| i.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                },
+            }),
+            _ => Ok(ContentPart::Other(v)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,6 +413,42 @@ mod tests {
         let out = serde_json::to_value(&req).unwrap();
         assert!(!out.as_object().unwrap().contains_key("extra"));
         assert!(req.extra.is_object() && req.extra.as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_chat_message_fields_round_trip_verbatim() {
+        let raw = json!({
+            "model": "gpt-4",
+            "messages": [{
+                "role": "assistant",
+                "content": "hi",
+                "reasoning_content": "earlier chain of thought",
+                "cache_control": {"type": "ephemeral"},
+                "refusal": null,
+                "audio": {"id": "audio_1"}
+            }]
+        });
+        let req: OpenAIRequest = serde_json::from_value(raw.clone()).unwrap();
+        let out = serde_json::to_value(&req).unwrap();
+        assert_eq!(out["messages"][0], raw["messages"][0]);
+    }
+
+    #[test]
+    fn unknown_chat_content_parts_round_trip_verbatim() {
+        let raw = json!({
+            "model": "gpt-4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "listen"},
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+                    {"type": "file", "file": {"file_id": "file_123"}}
+                ]
+            }]
+        });
+        let req: OpenAIRequest = serde_json::from_value(raw.clone()).unwrap();
+        let out = serde_json::to_value(&req).unwrap();
+        assert_eq!(out["messages"][0]["content"], raw["messages"][0]["content"]);
     }
 
     #[test]

@@ -96,6 +96,9 @@ inquire = { version = "0.9.4", default-features = false, features = [
 ] }
 tokenx-rs = "0.1.0"
 
+# Shared wire helpers (session IDs, search backends) also consumed by the website proxy.
+klava-wire = { path = "crates/klava-wire" }
+
 # Decision model (System One / jigor) used to tune web-search settings.
 # Remote-only: `default-features = false` keeps ONNX Runtime out of the tree.
 jigor = { version = "0.1.14", default-features = false, optional = true }

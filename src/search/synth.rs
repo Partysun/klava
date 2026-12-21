@@ -136,6 +136,7 @@ fn build_body(
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             },
             openai::Message {
                 role: "user".to_string(),
@@ -145,6 +146,7 @@ fn build_body(
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             },
         ],
         max_tokens: None,

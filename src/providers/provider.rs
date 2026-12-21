@@ -512,6 +512,10 @@ mod tests {
         // Unknown OpenAI-compatible endpoint -> klava (the default).
         let custom = entry("https://chat.example.com", None);
         assert_eq!(custom.jigor_backend(), Some(JigorBackend::Klava));
+
+        // CommandCode's Provider/MOAT endpoints get their System One path.
+        let cmd = entry("https://api.commandcode.ai/provider", None);
+        assert_eq!(cmd.jigor_backend(), Some(JigorBackend::Commandcode));
     }
 
     #[cfg(feature = "klava")]

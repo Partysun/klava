@@ -79,6 +79,15 @@ fn decisions_url(base: &str, backend: crate::providers::JigorBackend) -> String 
     }
     match backend {
         JigorBackend::Openrouter => format!("{base}/alpha/decisions"),
+        // CommandCode's System One endpoint is `/v1/systemone` under the
+        // Provider (`/provider`) or MOAT (`/inference`) base.
+        JigorBackend::Commandcode => {
+            if base.ends_with("/v1") {
+                format!("{base}/systemone")
+            } else {
+                format!("{base}/v1/systemone")
+            }
+        }
         // Klava and self-hosted klava-wire gateways.
         JigorBackend::Klava | JigorBackend::Cloudflare => {
             if base.contains("/client/v4/accounts/") {
@@ -140,6 +149,18 @@ fn build_backend(config: &Config, model: &str) -> Result<Backend, String> {
             }
             backend.api_key = entry_key
                 .or_else(|| api_key(config))
+                .ok_or_else(|| format!("no key available for decide model '{}'", entry.name))?;
+            backend.timeout_secs = DECIDE_TIMEOUT_SECS;
+            Ok(Backend::Klava(backend))
+        }
+        // CommandCode's System One wire matches the klava backend; only the
+        // credentials and path differ.
+        JigorBackend::Commandcode => {
+            let mut backend = jigor::KlavaBackend::for_model(&upstream);
+            if let Some(base) = base {
+                backend.base_url = decisions_url(&base, backend_kind);
+            }
+            backend.api_key = entry_key
                 .ok_or_else(|| format!("no key available for decide model '{}'", entry.name))?;
             backend.timeout_secs = DECIDE_TIMEOUT_SECS;
             Ok(Backend::Klava(backend))
@@ -470,6 +491,14 @@ mod tests {
         assert_eq!(
             decisions_url("https://openrouter.ai/api", JigorBackend::Openrouter),
             "https://openrouter.ai/api/alpha/decisions"
+        );
+        assert_eq!(
+            decisions_url("https://api.commandcode.ai/provider", JigorBackend::Commandcode),
+            "https://api.commandcode.ai/provider/v1/systemone"
+        );
+        assert_eq!(
+            decisions_url("https://api.commandcode.ai/inference/v1", JigorBackend::Commandcode),
+            "https://api.commandcode.ai/inference/v1/systemone"
         );
         // An explicit endpoint is never rewritten.
         assert_eq!(

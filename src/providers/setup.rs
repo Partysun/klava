@@ -118,6 +118,7 @@ pub fn entry(
         reasoning_effort_cap: None,
         reasoning_model: None,
         completion_model: None,
+        supports_cache_control: false,
     }
 }
 

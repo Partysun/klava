@@ -64,6 +64,7 @@ pub enum JigorBackend {
     Klava,
     Openrouter,
     Cloudflare,
+    Commandcode,
 }
 
 impl JigorBackend {
@@ -72,6 +73,7 @@ impl JigorBackend {
             "klava" => Some(Self::Klava),
             "openrouter" | "open-router" => Some(Self::Openrouter),
             "cloudflare" | "cf" => Some(Self::Cloudflare),
+            "commandcode" | "command-code" | "cmd" => Some(Self::Commandcode),
             _ => None,
         }
     }
@@ -81,8 +83,13 @@ impl JigorBackend {
             Self::Klava => "klava",
             Self::Openrouter => "openrouter",
             Self::Cloudflare => "cloudflare",
+            Self::Commandcode => "commandcode",
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One `[[models]]` entry: everything needed to send a chat-completions
@@ -122,6 +129,12 @@ pub struct Model {
     /// level the client asked for. Useful for models that reject `xhigh`/`max`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_cap: Option<String>,
+    /// Forward Anthropic `cache_control` hints from `/v1/messages` requests
+    /// into Chat Completions content parts. Off by default because most
+    /// OpenAI-compatible providers reject unknown content-part fields; enable
+    /// it for OpenRouter/Anthropic-compatible gateways that understand them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_cache_control: bool,
 
     // ---- Legacy fields (pre-`[[models]]` `[[providers]]` only) ------------
     // Read for migration and cleared when the config is rewritten; never
@@ -179,6 +192,8 @@ impl Model {
                     Some(JigorBackend::Openrouter)
                 } else if host == "api.cloudflare.com" {
                     Some(JigorBackend::Cloudflare)
+                } else if host == "commandcode.ai" || host.ends_with(".commandcode.ai") {
+                    Some(JigorBackend::Commandcode)
                 } else {
                     // Unknown OpenAI-compatible endpoints (custom gateways
                     // serving the klava wire) default to the klava backend.

@@ -26,6 +26,17 @@ pub fn anthropic_to_openai(
     reasoning_model: Option<String>,
     completion_model: Option<String>,
 ) -> Result<openai::OpenAIRequest> {
+    anthropic_to_openai_with_options(req, reasoning_model, completion_model, false)
+}
+
+/// Same conversion, optionally forwarding Anthropic `cache_control` hints into
+/// Chat Completions content parts for providers/gateways that understand them.
+pub fn anthropic_to_openai_with_options(
+    req: anthropic::AnthropicRequest,
+    reasoning_model: Option<String>,
+    completion_model: Option<String>,
+    forward_cache_control: bool,
+) -> Result<openai::OpenAIRequest> {
     // Thinking is requested when `thinking.type` is `enabled` or the newer
     // `adaptive`. `disabled` (and an absent block) mean no thinking.
     let has_thinking = req
@@ -61,16 +72,28 @@ pub fn anthropic_to_openai(
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    extra: Default::default(),
                 });
             }
             anthropic::SystemPrompt::Multiple(messages) => {
                 for msg in messages {
+                    let content = match (forward_cache_control, msg.cache_control) {
+                        (true, Some(cache_control)) => {
+                            openai::MessageContent::Parts(vec![openai::ContentPart::Other(json!({
+                                "type": "text",
+                                "text": msg.text,
+                                "cache_control": cache_control,
+                            }))])
+                        }
+                        _ => openai::MessageContent::Text(msg.text),
+                    };
                     openai_messages.push(openai::Message {
                         role: "system".to_string(),
-                        content: Some(openai::MessageContent::Text(msg.text)),
+                        content: Some(content),
                         tool_calls: None,
                         tool_call_id: None,
                         name: None,
+                        extra: Default::default(),
                     });
                 }
             }
@@ -79,7 +102,7 @@ pub fn anthropic_to_openai(
 
     // Convert user/assistant messages
     for msg in req.messages {
-        let converted = convert_message(msg)?;
+        let converted = convert_message_with_options(msg, forward_cache_control)?;
         openai_messages.extend(converted);
     }
 
@@ -154,7 +177,15 @@ pub fn anthropic_to_openai(
 }
 
 /// Convert a single Anthropic message to one or more OpenAI messages
+#[cfg(test)]
 fn convert_message(msg: anthropic::Message) -> Result<Vec<openai::Message>> {
+    convert_message_with_options(msg, false)
+}
+
+fn convert_message_with_options(
+    msg: anthropic::Message,
+    forward_cache_control: bool,
+) -> Result<Vec<openai::Message>> {
     let mut result = Vec::new();
 
     match msg.content {
@@ -165,6 +196,7 @@ fn convert_message(msg: anthropic::Message) -> Result<Vec<openai::Message>> {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             });
         }
         anthropic::MessageContent::Blocks(blocks) => {
@@ -173,14 +205,34 @@ fn convert_message(msg: anthropic::Message) -> Result<Vec<openai::Message>> {
 
             for block in blocks {
                 match block {
-                    anthropic::ContentBlock::Text { text, .. } => {
-                        current_content_parts.push(openai::ContentPart::Text { text });
+                    anthropic::ContentBlock::Text { text, cache_control } => {
+                        if forward_cache_control
+                            && let Some(cache_control) = cache_control
+                        {
+                            current_content_parts.push(openai::ContentPart::Other(json!({
+                                "type": "text",
+                                "text": text,
+                                "cache_control": cache_control,
+                            })));
+                        } else {
+                            current_content_parts.push(openai::ContentPart::Text { text });
+                        }
                     }
                     anthropic::ContentBlock::Image { source } => {
-                        let data_url = format!("data:{};base64,{}", source.media_type, source.data);
-                        current_content_parts.push(openai::ContentPart::ImageUrl {
-                            image_url: openai::ImageUrl { url: data_url },
-                        });
+                        let url = match source.source_type.as_str() {
+                            "url" => source.url.unwrap_or_default(),
+                            "base64" => format!(
+                                "data:{};base64,{}",
+                                source.media_type.unwrap_or_default(),
+                                source.data.unwrap_or_default()
+                            ),
+                            _ => String::new(),
+                        };
+                        if !url.is_empty() {
+                            current_content_parts.push(openai::ContentPart::ImageUrl {
+                                image_url: openai::ImageUrl { url },
+                            });
+                        }
                     }
                     anthropic::ContentBlock::ToolUse { id, name, input } => {
                         tool_calls.push(openai::ToolCall {
@@ -220,7 +272,16 @@ fn convert_message(msg: anthropic::Message) -> Result<Vec<openai::Message>> {
                             tool_calls: None,
                             tool_call_id: Some(anthropic_to_openai_id(&tool_use_id)),
                             name: None,
+                            extra: Default::default(),
                         });
+                    }
+                    anthropic::ContentBlock::Document {
+                        source,
+                        title,
+                        context,
+                    } => {
+                        let text = document_to_text(source, title.as_deref(), context.as_deref())?;
+                        current_content_parts.push(openai::ContentPart::Text { text });
                     }
                     anthropic::ContentBlock::Thinking { .. } => {
                         // Skip thinking blocks in request
@@ -256,12 +317,70 @@ fn convert_message(msg: anthropic::Message) -> Result<Vec<openai::Message>> {
                     },
                     tool_call_id: None,
                     name: None,
+                    extra: Default::default(),
                 });
             }
         }
     }
 
     Ok(result)
+}
+
+/// Convert an Anthropic document block into text for Chat Completions.
+///
+/// Plain-text documents (inline `text` sources, or base64 with a `text/*`
+/// media type) have an exact text equivalent. Binary/PDF, URL and file-id
+/// sources would need provider-specific file APIs; reject them explicitly
+/// instead of silently dropping the attachment.
+fn document_to_text(
+    source: anthropic::DocumentSource,
+    title: Option<&str>,
+    context: Option<&str>,
+) -> Result<String> {
+    let body = match source {
+        anthropic::DocumentSource::Text { data, .. } => data,
+        anthropic::DocumentSource::Base64 { media_type, data } => {
+            if !media_type.to_ascii_lowercase().starts_with("text/") {
+                return Err(Error::Transform(format!(
+                    "unsupported_feature: binary document blocks ({media_type}) cannot be proxied \
+                     over Chat Completions; extract the text or use a provider with document support"
+                )));
+            }
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data.as_bytes())
+                .map_err(|e| Error::Transform(format!("invalid base64 document: {e}")))?;
+            String::from_utf8(bytes).map_err(|_| {
+                Error::Transform("unsupported_feature: document is not valid UTF-8 text".to_string())
+            })?
+        }
+        anthropic::DocumentSource::Url { url } => {
+            return Err(Error::Transform(format!(
+                "unsupported_feature: URL document sources ({url}) cannot be proxied over Chat \
+                 Completions; include the document text directly"
+            )));
+        }
+        anthropic::DocumentSource::File { file_id } => {
+            return Err(Error::Transform(format!(
+                "unsupported_feature: file document sources ({file_id}) cannot be proxied over Chat \
+                 Completions; include the document text directly"
+            )));
+        }
+        anthropic::DocumentSource::Unknown => {
+            return Err(Error::Transform(
+                "unsupported_feature: unknown Anthropic document source type".to_string(),
+            ));
+        }
+    };
+    let mut text = String::new();
+    if let Some(title) = title.filter(|t| !t.is_empty()) {
+        text.push_str(&format!("Document: {title}\n"));
+    }
+    if let Some(context) = context.filter(|c| !c.is_empty()) {
+        text.push_str(&format!("Context: {context}\n"));
+    }
+    text.push_str(&body);
+    Ok(text)
 }
 
 /// Transform OpenAI response to Anthropic format
@@ -403,8 +522,9 @@ mod tests {
             content: anthropic::MessageContent::Blocks(vec![anthropic::ContentBlock::Image {
                 source: anthropic::ImageSource {
                     source_type: "base64".to_string(),
-                    media_type: "image/png".to_string(),
-                    data: "iVBORw0KGgo=".to_string(),
+                    media_type: Some("image/png".to_string()),
+                    data: Some("iVBORw0KGgo=".to_string()),
+                    url: None,
                 },
             }]),
         };
@@ -417,6 +537,105 @@ mod tests {
             panic!("expected an image part, got {parts:?}");
         };
         assert_eq!(image_url.url, "data:image/png;base64,iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn test_url_image_block_stays_a_url() {
+        let msg = anthropic::Message {
+            role: "user".to_string(),
+            content: anthropic::MessageContent::Blocks(vec![anthropic::ContentBlock::Image {
+                source: anthropic::ImageSource {
+                    source_type: "url".to_string(),
+                    media_type: None,
+                    data: None,
+                    url: Some("https://example.test/cat.png".to_string()),
+                },
+            }]),
+        };
+        let converted = convert_message(msg).unwrap();
+        let Some(openai::MessageContent::Parts(parts)) = &converted[0].content else {
+            panic!("expected content parts, got {:?}", converted[0].content);
+        };
+        let Some(openai::ContentPart::ImageUrl { image_url }) = parts.first() else {
+            panic!("expected an image part, got {parts:?}");
+        };
+        assert_eq!(image_url.url, "https://example.test/cat.png");
+    }
+
+    #[test]
+    fn test_document_blocks_convert_or_reject_explicitly() {
+        // Plain text inline document becomes text content (title/context kept).
+        let msg = anthropic::Message {
+            role: "user".to_string(),
+            content: anthropic::MessageContent::Blocks(vec![anthropic::ContentBlock::Document {
+                source: anthropic::DocumentSource::Text {
+                    media_type: Some("text/plain".to_string()),
+                    data: "hello doc".to_string(),
+                },
+                title: Some("notes.txt".to_string()),
+                context: Some("user uploaded".to_string()),
+            }]),
+        };
+        let converted = convert_message(msg).unwrap();
+        let text = match &converted[0].content {
+            Some(openai::MessageContent::Text(text)) => text.clone(),
+            Some(openai::MessageContent::Parts(parts)) => match &parts[0] {
+                openai::ContentPart::Text { text } => text.clone(),
+                other => panic!("expected text part, got {other:?}"),
+            },
+            other => panic!("expected content, got {other:?}"),
+        };
+        assert!(text.contains("Document: notes.txt"));
+        assert!(text.contains("hello doc"));
+
+        // Base64 text/plain is decoded.
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("decoded pdf-ish text");
+        let msg = anthropic::Message {
+            role: "user".to_string(),
+            content: anthropic::MessageContent::Blocks(vec![anthropic::ContentBlock::Document {
+                source: anthropic::DocumentSource::Base64 {
+                    media_type: "text/plain".to_string(),
+                    data: encoded,
+                },
+                title: None,
+                context: None,
+            }]),
+        };
+        let converted = convert_message(msg).unwrap();
+        let text = match &converted[0].content {
+            Some(openai::MessageContent::Text(text)) => text.clone(),
+            Some(openai::MessageContent::Parts(parts)) => match &parts[0] {
+                openai::ContentPart::Text { text } => text.clone(),
+                other => panic!("expected text part, got {other:?}"),
+            },
+            other => panic!("expected content, got {other:?}"),
+        };
+        assert_eq!(text, "decoded pdf-ish text");
+
+        // Binary PDFs / URL documents are explicit unsupported errors.
+        for source in [
+            anthropic::DocumentSource::Base64 {
+                media_type: "application/pdf".to_string(),
+                data: "AAAA".to_string(),
+            },
+            anthropic::DocumentSource::Url {
+                url: "https://example.test/doc.pdf".to_string(),
+            },
+        ] {
+            let msg = anthropic::Message {
+                role: "user".to_string(),
+                content: anthropic::MessageContent::Blocks(vec![
+                    anthropic::ContentBlock::Document {
+                        source,
+                        title: None,
+                        context: None,
+                    },
+                ]),
+            };
+            let err = convert_message(msg).unwrap_err().to_string();
+            assert!(err.contains("unsupported_feature"), "{err}");
+        }
     }
 
     #[test]
@@ -444,6 +663,49 @@ mod tests {
 
         let cleaned = clean_schema(schema);
         assert_eq!(cleaned["properties"]["url"].get("format"), None);
+    }
+
+    #[test]
+    fn cache_control_hints_are_forwarded_only_when_enabled() {
+        let req_json = json!({
+            "model": "claude-opus-5",
+            "max_tokens": 100,
+            "system": [
+                {"type": "text", "text": "system", "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "hello",
+                    "cache_control": {"type": "ephemeral"}
+                }]
+            }]
+        });
+        // Default: hints are dropped for generic OpenAI-compatible providers.
+        let req: anthropic::AnthropicRequest = serde_json::from_value(req_json.clone()).unwrap();
+        let out = anthropic_to_openai(req, None, None).unwrap();
+        let v = serde_json::to_value(&out).unwrap();
+        assert!(v.get("cache_control").is_none());
+        assert!(!v.to_string().contains("cache_control"), "{v}");
+
+        // Enabled: hints travel on the text content parts.
+        let req: anthropic::AnthropicRequest = serde_json::from_value(req_json).unwrap();
+        let out = anthropic_to_openai_with_options(req, None, None, true).unwrap();
+        let v = serde_json::to_value(&out).unwrap();
+        let sys_part = &v["messages"][0]["content"][0];
+        assert_eq!(
+            sys_part["cache_control"],
+            json!({"type": "ephemeral"}),
+            "{v}"
+        );
+        let user_part = &v["messages"][1]["content"][0];
+        assert_eq!(
+            user_part["cache_control"],
+            json!({"type": "ephemeral"}),
+            "{v}"
+        );
+        assert_eq!(user_part["text"], json!("hello"));
     }
 
     #[test]

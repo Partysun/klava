@@ -41,8 +41,8 @@ fn responses_text_format_to_openai(format: &responses::ResponsesTextFormat) -> O
 }
 
 /// Convert a Responses content field into the plain text an OpenAI Chat
-/// message carries. Image/file parts become placeholders (this proxy does not
-/// inline attachments on the Chat path).
+/// message carries. Used where the Chat surface has no multimodal equivalent
+/// (tool result content).
 fn content_to_text(content: Option<responses::ResponsesContent>) -> String {
     match content {
         Some(responses::ResponsesContent::Text(text)) => text,
@@ -57,6 +57,73 @@ fn content_to_text(content: Option<responses::ResponsesContent>) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         None => String::new(),
+    }
+}
+
+/// Convert a Responses message's content into Chat Completions content.
+/// Text-only content stays a single string (preserving the old joining
+/// behaviour); `input_image` with an `image_url` becomes a real `image_url`
+/// part instead of a text placeholder.
+fn content_to_openai(content: Option<responses::ResponsesContent>) -> openai::MessageContent {
+    match content {
+        Some(responses::ResponsesContent::Text(text)) => openai::MessageContent::Text(text),
+        Some(responses::ResponsesContent::Array(items)) => {
+            let has_media = items.iter().any(|item| {
+                matches!(
+                    item,
+                    responses::ResponsesContentItem::InputImage {
+                        image_url: Some(_),
+                        ..
+                    }
+                )
+            });
+            if !has_media {
+                let text = items
+                    .iter()
+                    .map(|item| match item {
+                        responses::ResponsesContentItem::InputText { text } => text.clone(),
+                        responses::ResponsesContentItem::OutputText { text } => text.clone(),
+                        responses::ResponsesContentItem::InputImage { .. } => {
+                            "[IMAGE]".to_string()
+                        }
+                        responses::ResponsesContentItem::InputFile { .. } => "[FILE]".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return openai::MessageContent::Text(text);
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    responses::ResponsesContentItem::InputText { text } => {
+                        parts.push(openai::ContentPart::Text { text });
+                    }
+                    responses::ResponsesContentItem::OutputText { text } => {
+                        parts.push(openai::ContentPart::Text { text });
+                    }
+                    responses::ResponsesContentItem::InputImage {
+                        image_url: Some(url),
+                        ..
+                    } => {
+                        parts.push(openai::ContentPart::ImageUrl {
+                            image_url: openai::ImageUrl { url },
+                        });
+                    }
+                    responses::ResponsesContentItem::InputImage { .. } => {
+                        parts.push(openai::ContentPart::Text {
+                            text: "[IMAGE]".to_string(),
+                        });
+                    }
+                    responses::ResponsesContentItem::InputFile { .. } => {
+                        parts.push(openai::ContentPart::Text {
+                            text: "[FILE]".to_string(),
+                        });
+                    }
+                }
+            }
+            openai::MessageContent::Parts(parts)
+        }
+        None => openai::MessageContent::Text(String::new()),
     }
 }
 
@@ -93,6 +160,34 @@ fn append_assistant_text(message: &mut openai::Message, text: &str) {
 
 /// Transform Responses request to OpenAI format
 pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIRequest> {
+    // Chat Completions upstreams are stateless: reject stateful Responses
+    // controls loudly instead of echoing fields that do nothing.
+    if req.background {
+        return Err(Error::Transform(
+            "unsupported_feature: background responses are not supported behind klava; \
+             retry with background=false and stream=true or false"
+                .to_string(),
+        ));
+    }
+    if req.conversation.is_some() {
+        return Err(Error::Transform(
+            "unsupported_feature: conversation is not supported behind klava; \
+             send the full input history instead"
+                .to_string(),
+        ));
+    }
+    if req
+        .extra
+        .get("previous_response_id")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(Error::Transform(
+            "unsupported_feature: previous_response_id is not supported behind klava; \
+             send the full input history instead"
+                .to_string(),
+        ));
+    }
+
     // Convert input items to OpenAI messages
     let mut openai_messages = Vec::new();
 
@@ -107,6 +202,7 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            extra: Default::default(),
         });
     }
 
@@ -120,6 +216,7 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                extra: Default::default(),
             });
         }
         responses::ResponsesInput::Items(input_items) => {
@@ -127,7 +224,7 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
                 match input_item {
                     responses::InputItem::Message { role, content } => {
                         let role = normalize_response_role(role);
-                        let content_text = content_to_text(content);
+                        let content_text = content_to_text(content.clone());
 
                         // A turn's assistant text and its function calls arrive
                         // as separate items. Chat Completions expects one
@@ -145,10 +242,11 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
 
                         openai_messages.push(openai::Message {
                             role,
-                            content: Some(openai::MessageContent::Text(content_text)),
+                            content: Some(content_to_openai(content)),
                             tool_calls: None,
                             tool_call_id: None,
                             name: None,
+                            extra: Default::default(),
                         });
                     }
                     responses::InputItem::FunctionCall {
@@ -175,6 +273,7 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
                                 tool_calls: Some(vec![tool_call]),
                                 tool_call_id: None,
                                 name: None,
+                                extra: Default::default(),
                             });
                         }
                     }
@@ -195,6 +294,7 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
                             tool_calls: None,
                             tool_call_id: Some(call_id),
                             name: None,
+                            extra: Default::default(),
                         });
                     }
                     responses::InputItem::Reasoning { .. } => {
@@ -208,27 +308,40 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
         }
     }
 
-    // Convert tools - req.tools is Vec<ResponsesTool> so we need to handle it differently
+    // Convert tools. Only function tools have a Chat Completions equivalent;
+    // provider-hosted tools (web_search, file_search, computer_use, ...) and
+    // freeform custom tools must not be silently rewritten into `unnamed_tool`.
     let tools = if req.tools.is_empty() {
         None
     } else {
-        Some(
-            req.tools
-                .into_iter()
-                .map(|t| {
-                    // Map all tools to "function" type for compatibility.
-                    // Some providers don't support other types like "web_search".
-                    openai::Tool {
-                        tool_type: "function".to_string(),
-                        function: openai::Function {
-                            name: t.name.unwrap_or_else(|| "unnamed_tool".to_string()),
-                            description: t.description,
-                            parameters: clean_schema(t.parameters),
-                        },
-                    }
-                })
-                .collect(),
-        )
+        let mut converted = Vec::with_capacity(req.tools.len());
+        for t in req.tools {
+            if t.tool_type != "function" {
+                return Err(Error::Transform(format!(
+                    "unsupported_feature: Responses tool type '{}' cannot be proxied \
+                     over Chat Completions",
+                    t.tool_type
+                )));
+            }
+            let name = t
+                .name
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| {
+                    Error::Transform(
+                        "unsupported_feature: Responses function tool is missing a name"
+                            .to_string(),
+                    )
+                })?;
+            converted.push(openai::Tool {
+                tool_type: "function".to_string(),
+                function: openai::Function {
+                    name,
+                    description: t.description,
+                    parameters: clean_schema(t.parameters),
+                },
+            });
+        }
+        Some(converted)
     };
 
     // Forward `reasoning.effort` when the Responses request set one.
@@ -1212,8 +1325,63 @@ mod tests {
 
         let out = responses_to_openai(req).unwrap();
         match out.messages[0].content.as_ref() {
-            Some(openai::MessageContent::Text(text)) => assert_eq!(text, "look [IMAGE]"),
-            other => panic!("expected text content, got {other:?}"),
+            Some(openai::MessageContent::Parts(parts)) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(parts[0], openai::ContentPart::Text { .. }));
+                match &parts[1] {
+                    openai::ContentPart::ImageUrl { image_url } => {
+                        assert_eq!(image_url.url, "data:image/png;base64,AAAA");
+                    }
+                    other => panic!("expected image_url part, got {other:?}"),
+                }
+            }
+            other => panic!("expected multimodal content, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn responses_rejects_stateful_fields_explicitly() {
+        for (field, value) in [
+            ("background", json!(true)),
+            ("conversation", json!("conv_1")),
+            ("previous_response_id", json!("resp_prev")),
+        ] {
+            let mut v = json!({
+                "model": "gpt-4",
+                "input": "hi",
+            });
+            v[field] = value;
+            let req: ResponsesRequest = serde_json::from_value(v).unwrap();
+            let err = responses_to_openai(req).unwrap_err().to_string();
+            assert!(
+                err.contains("unsupported_feature") && err.contains(field),
+                "{field}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_rejects_non_function_tools_explicitly() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4",
+            "input": "hi",
+            "tools": [{"type": "web_search"}],
+        }))
+        .unwrap();
+        let err = responses_to_openai(req).unwrap_err().to_string();
+        assert!(err.contains("unsupported_feature"), "{err}");
+        assert!(err.contains("web_search"), "{err}");
+    }
+
+    #[test]
+    fn responses_rejects_nameless_function_tool() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4",
+            "input": "hi",
+            "tools": [{"type": "function", "parameters": {"type": "object"}}],
+        }))
+        .unwrap();
+        let err = responses_to_openai(req).unwrap_err().to_string();
+        assert!(err.contains("unsupported_feature"), "{err}");
     }
 }

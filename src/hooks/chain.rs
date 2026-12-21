@@ -41,6 +41,18 @@ impl HookChain {
         self
     }
 
+    /// Whether executing this stage would do anything observable.
+    ///
+    /// Logging hooks only emit at TRACE; when that level is disabled and no
+    /// other hook is registered for the stage, callers can skip the JSON
+    /// Value round-trip that exists solely to feed the hook.
+    pub fn runs_hooks(&self, stage: HookStage) -> bool {
+        let trace_enabled = tracing::enabled!(tracing::Level::TRACE);
+        self.hooks.iter().any(|(hook_stage, name, _)| {
+            *hook_stage == stage && !(*name == "logging" && !trace_enabled)
+        })
+    }
+
     /// Execute all hooks for a given stage
     /// Runs hooks in the order they were added
     pub fn execute(&self, stage: HookStage, data: Value, config: &Config) -> Result<Value> {

@@ -1,8 +1,10 @@
 use crate::error::Error;
 use crate::models::openai::*;
 use crate::stream_converter::{ChatChunkConverter, UniversalConverter};
+use async_stream::stream;
 use bytes::Bytes;
-use tokio_stream::Stream;
+use serde_json::{Value, json};
+use tokio_stream::{Stream, StreamExt};
 
 /// Minimal OpenAI ChatChunkConverter - pure passthrough with null id/type fix.
 /// Handles CloudRu/vLLM sending null id/type on continuation chunks by tracking
@@ -136,6 +138,181 @@ where
     let converter = OpenaiPassthrough::new();
     let universal = UniversalConverter::new(converter);
     universal.convert(stream)
+}
+
+/// Lossless OpenAI Chat SSE passthrough.
+///
+/// Forward upstream events byte-for-byte (preserving fields this version of
+/// klava does not model) and only rewrite a chunk when the CloudRu/vLLM null
+/// tool-call id/type quirk needs fixing. Drops empty-choice trailing chunks
+/// without usage and trailing chunks after completion, like [`OpenaiPassthrough`].
+#[derive(Default)]
+struct RawPassthroughState {
+    tool_call_ids: std::collections::HashMap<u64, String>,
+    tool_call_types: std::collections::HashMap<u64, String>,
+    completed: bool,
+}
+
+fn extract_raw_data_payload(event: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = Vec::new();
+    for line in event.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(payload) = line.strip_prefix(b"data:") {
+            let payload = payload
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|i| &payload[i..])
+                .unwrap_or(&[]);
+            let end = payload
+                .iter()
+                .rposition(|b| !b.is_ascii_whitespace())
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if end > 0 {
+                parts.push(&payload[..end]);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(&b'\n'))
+    }
+}
+
+/// Rewrite null tool-call id/type from prior chunks. Returns true if mutated.
+fn fix_raw_tool_calls(v: &mut Value, state: &mut RawPassthroughState) -> bool {
+    let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for choice in choices {
+        let Some(tool_calls) = choice
+            .get_mut("delta")
+            .and_then(|d| d.get_mut("tool_calls"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for tc in tool_calls {
+            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(id) = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                state.tool_call_ids.insert(index, id.to_string());
+            } else if let Some(id) = state.tool_call_ids.get(&index) {
+                let needs = tc.get("id").is_none_or(Value::is_null);
+                if needs {
+                    tc["id"] = json!(id);
+                    changed = true;
+                }
+            }
+            if let Some(t) = tc
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                state.tool_call_types.insert(index, t.to_string());
+            } else if let Some(t) = state.tool_call_types.get(&index) {
+                let needs = tc.get("type").is_none_or(Value::is_null);
+                if needs {
+                    tc["type"] = json!(t);
+                    changed = true;
+                }
+            }
+            if tc.get("id").is_some_and(Value::is_null) {
+                tc.as_object_mut().map(|o| o.remove("id"));
+                changed = true;
+            }
+            if tc.get("type").is_some_and(Value::is_null) {
+                tc.as_object_mut().map(|o| o.remove("type"));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Return the bytes to forward for one complete SSE event, or empty to drop.
+fn process_raw_event(event: &[u8], state: &mut RawPassthroughState) -> Vec<u8> {
+    let Some(payload) = extract_raw_data_payload(event) else {
+        return event.to_vec();
+    };
+    if payload == b"[DONE]" {
+        return event.to_vec();
+    }
+    let Ok(mut v) = serde_json::from_slice::<Value>(&payload) else {
+        // Unknown/non-JSON event: pass through rather than truncate the stream.
+        return event.to_vec();
+    };
+    if v.get("error").is_some_and(|err| !err.is_null()) {
+        return event.to_vec();
+    }
+    let has_usage = v.get("usage").is_some_and(|u| !u.is_null());
+    let choices = v.get("choices").and_then(Value::as_array);
+    let empty_choices = choices.is_some_and(|c| c.is_empty());
+    if empty_choices && !has_usage {
+        return Vec::new();
+    }
+    if state.completed && !has_usage {
+        return Vec::new();
+    }
+    if let Some(first) = choices.and_then(|c| c.first())
+        && let Some(reason) = first.get("finish_reason").and_then(Value::as_str)
+        && matches!(reason, "stop" | "tool_calls" | "length")
+    {
+        state.completed = true;
+    }
+    if fix_raw_tool_calls(&mut v, state) {
+        let mut out = Vec::with_capacity(event.len() + 16);
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(&serde_json::to_vec(&v).unwrap_or_default());
+        out.extend_from_slice(b"\n\n");
+        out
+    } else {
+        event.to_vec()
+    }
+}
+
+/// Public function for the lossless OpenAI Chat streaming response path.
+pub fn openai_raw_passthrough<S>(
+    stream: S,
+) -> impl Stream<Item = Result<Bytes, Error>> + 'static
+where
+    S: Stream<Item = Result<Bytes, Error>> + Unpin + 'static,
+{
+    stream! {
+        tokio::pin!(stream);
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut state = RawPassthroughState::default();
+        while let Some(result) = stream.next().await {
+            let chunk = match result {
+                Ok(c) => c,
+                Err(e) => {
+                    yield Err(e);
+                    break;
+                }
+            };
+            buffer.extend_from_slice(&chunk);
+            let mut out = Vec::new();
+            while let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
+                let event: Vec<u8> = buffer.drain(..pos + 2).collect();
+                out.extend_from_slice(&process_raw_event(&event, &mut state));
+            }
+            if !out.is_empty() {
+                yield Ok(Bytes::from(out));
+            }
+        }
+        if !buffer.is_empty() {
+            let tail = std::mem::take(&mut buffer);
+            let out = process_raw_event(&tail, &mut state);
+            if !out.is_empty() {
+                yield Ok(Bytes::from(out));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -410,5 +587,34 @@ data: [DONE]
         //
         // // Should have [DONE]
         // assert!(combined.contains("[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn test_raw_passthrough_preserves_new_fields_and_fixes_null_tool_ids() {
+        let input = concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":null,\"function\":{\"arguments\":\"\\\"a\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}],\"service_tier\":\"flexible\",\"choices_extra\":{\"x\":1}}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"refusal\":\"no\"},\"finish_reason\":null,\"logprobs\":{\"content\":[]}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"future_metric\":{\"x\":1}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let stream = iter(vec![Ok::<Bytes, Error>(Bytes::from(input))]);
+        let out: Vec<_> = openai_raw_passthrough(stream)
+            .filter_map(|r| async move { r.ok() })
+            .collect()
+            .await;
+        let text: String = out
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .collect();
+        // Null id/type filled from the first tool-call chunk.
+        assert!(text.contains("\"id\":\"call_1\""), "{text}");
+        assert!(text.contains("\"type\":\"function\""), "{text}");
+        // Unknown/new fields survive intact.
+        assert!(text.contains("\"service_tier\":\"flexible\""), "{text}");
+        assert!(text.contains("\"choices_extra\":{\"x\":1}"), "{text}");
+        assert!(text.contains("\"refusal\":\"no\""), "{text}");
+        assert!(text.contains("\"logprobs\":{\"content\":[]}"), "{text}");
+        assert!(text.contains("\"future_metric\":{\"x\":1}"), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
     }
 }

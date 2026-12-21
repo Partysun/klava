@@ -355,6 +355,12 @@ the public alias agents send and see; when `model` is omitted, `name` is also
 sent upstream. The old `upstream_model` key is still accepted when loading an
 existing config, but klava writes new configs with `model`.
 
+Notice: `supports_cache_control = true` on a `[[models]]` entry forwards
+Anthropic `cache_control` hints from `/v1/messages` requests into the converted
+Chat Completions text content parts. Leave it off (default) for ordinary
+OpenAI-compatible endpoints that reject unknown content-part fields; enable it
+for OpenRouter/Anthropic-compatible gateways that understand the hints.
+
 Notice: klava model names may start with `~`, which the shell expands. Quote
 them on the command line: `klava providers set '~deepseek/deepseek-flash-latest'`.
 
@@ -386,6 +392,7 @@ backend switch to set:
 | `type = "klava"` (the default)                          | klava gateway          |
 | host `openrouter.ai`                                    | OpenRouter             |
 | host `api.cloudflare.com` (`…/accounts/<id>/ai/…`)      | Cloudflare Workers AI  |
+| host `commandcode.ai` (`…/provider` or `…/inference`)   | CommandCode (`/v1/systemone`) |
 | any other OpenAI-compatible gateway                     | klava wire (default)   |
 
 Credentials come from the entry (`api_key` / `api_key_name`), falling back to
