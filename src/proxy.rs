@@ -271,7 +271,7 @@ pub async fn proxy_anthropic(
     if route.entry.upstream_protocol() != crate::providers::UpstreamProtocol::Chat {
         return Err(Error::Transform(format!(
             "unsupported_feature: model '{}' is configured for upstream protocol '{}'; \
-             use the matching client API (/v1/{}), not /v1/chat/completions",
+             use the matching client API (/v1/{}), not /v1/messages",
             route.entry.name,
             route.entry.upstream_protocol().as_str(),
             route.entry.upstream_protocol().as_str()

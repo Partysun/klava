@@ -635,6 +635,12 @@ impl Extensions {
         self.active.iter().map(|e| e.name.as_str()).collect()
     }
 
+    /// An extension set with nothing active (used by tests that must not be
+    /// affected by a process-wide extensions directory).
+    pub fn empty() -> Self {
+        Self { active: Vec::new() }
+    }
+
     /// Run the request-side extension chain in name order.
     ///
     /// Later extensions see earlier extensions' output. A nested call may need a

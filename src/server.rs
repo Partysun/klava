@@ -30,6 +30,16 @@ pub fn create_app(
     hook_chain: Arc<HookChain>,
 ) -> Router {
     let extensions = Arc::new(crate::extensions::Extensions::from_config(&config));
+    create_app_with_extensions(config, client, cors, hook_chain, extensions)
+}
+
+fn create_app_with_extensions(
+    config: Arc<Config>,
+    client: Client,
+    cors: CorsLayer,
+    hook_chain: Arc<HookChain>,
+    extensions: Arc<crate::extensions::Extensions>,
+) -> Router {
     if !extensions.is_empty() {
         tracing::info!("Extensions active: {}", extensions.names().join(", "));
     }
@@ -704,7 +714,13 @@ mod integration_tests {
         let client = reqwest::Client::new();
         let cors = create_cors_layer();
         let chain = Arc::new(HookChain::new());
-        create_app(config, client, cors, chain)
+        create_app_with_extensions(
+            config,
+            client,
+            cors,
+            chain,
+            Arc::new(crate::extensions::Extensions::empty()),
+        )
     }
 
     #[tokio::test]

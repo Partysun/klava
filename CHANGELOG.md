@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.4.0] - 2026-12-21
+
+### Added
+
+- **Native upstream protocols for `/v1/messages` and `/v1/responses`.**
+  `[[models]]` entries accept `protocol = "chat" | "messages" | "responses"`
+  (`upstream_protocol` alias). CommandCode entries whose upstream model id
+  contains `claude` auto-select `messages`. When the client API matches the
+  entry protocol, klava forwards the raw payload to the provider's native
+  `/v1/messages` or `/v1/responses` endpoint (only `model` is switched, hooks
+  run, response model is restored including nested `message.model` /
+  `response.model`, streaming SSE passes through). A mismatched client API
+  returns `400 unsupported_feature`. Native forwarding is skipped when
+  extensions are installed (they expect the normalized OpenAI payload).
+- **`web_fetch` in the local search loop.** When CommandCode search/fetch is
+  configured, klava injects a `web_fetch` tool (`url`, optional `format`) next
+  to `web_search` and executes calls through CommandCode's `/v1/web-fetch`
+  route (`COMMANDCODE_WEB_FETCH_URL` overrides the derived URL), in both
+  streaming and non-streaming loops.
+- **Per-model `supports_cache_control` flag** forwards Anthropic
+  `cache_control` hints into Chat content parts for gateways that understand
+  them.
+- **Lossless Chat Completions responses.** Non-streaming
+  `/v1/chat/completions` returns raw upstream JSON (only model restored);
+  streaming preserves raw SSE events while keeping the CloudRu/vLLM null
+  tool-call id/type fix. Unknown Chat content parts (`input_audio`, `file`, ...)
+  and message-level fields (`reasoning_content`, `cache_control`, ...)
+  round-trip verbatim.
+- **Shared `klava-wire` crate** (session IDs + CommandCode search/fetch
+  backend) used by both klava-cli and the website proxy.
+
+### Fixed / changed
+
+- **Strict `400 unsupported_feature` contract** instead of silent drops:
+  non-`web_search` Anthropic server tools, binary/URL/file document blocks,
+  Responses stateful fields (`background: true`, `conversation`,
+  `previous_response_id`), non-function tools and nameless function tools are
+  rejected explicitly.
+- **Anthropic Messages fidelity**: URL image sources, plain-text documents
+  (inline/base64 decoded), adaptive/effort mapping, `cache_control` opt-in.
+- **Responses fidelity**: `input_image` with `image_url` becomes a real Chat
+  image part; `developer` roles/mixed tool calls handled as before.
+- **CommandCode decide backend** detects `commandcode.ai` entries and routes
+  to `/v1/systemone`; CLI request path skips JSON round-trips when only
+  disabled TRACE logging hooks are registered.
+
 ## [0.3.13] - 2026-12-19
 
 ### Added
