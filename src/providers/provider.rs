@@ -229,6 +229,14 @@ impl Model {
 
     /// Validate this entry's settings.
     pub fn validate_config(&self, _config: &Config) -> Result<()> {
+        if let Some(protocol) = &self.protocol
+            && crate::providers::UpstreamProtocol::parse(protocol).is_none()
+        {
+            return Err(Error::InvalidProtocol(format!(
+                "{}: {protocol} (expected chat | messages | responses)",
+                self.name
+            )));
+        }
         match self.provider_type {
             ProviderType::OpenAICompatible => {
                 let base_url = self.resolve_base_url().ok_or(Error::MissingBaseUrl)?;
@@ -296,6 +304,25 @@ impl Model {
         };
         Some(format!("{}{}", base_url.trim_end_matches('/'), path))
     }
+
+    fn default_api_url(&self, endpoint: &str) -> Option<String> {
+        let base_url = self.resolve_base_url()?;
+        Some(format!(
+            "{}/v1/{}",
+            base_url.trim_end_matches('/'),
+            endpoint
+        ))
+    }
+
+    /// Anthropic Messages endpoint for native-protocol entries.
+    pub fn messages_url(&self) -> Option<String> {
+        self.default_api_url("messages")
+    }
+
+    /// OpenAI Responses endpoint for native-protocol entries.
+    pub fn responses_url(&self) -> Option<String> {
+        self.default_api_url("responses")
+    }
 }
 
 #[cfg(test)]
@@ -313,6 +340,47 @@ mod tests {
             api_key_name: None,
             ..Model::default()
         }
+    }
+
+    #[test]
+    fn upstream_protocol_defaults_and_overrides() {
+        use crate::providers::UpstreamProtocol;
+
+        let cmd_claude = Model {
+            name: "claude".into(),
+            base_url: Some("https://api.commandcode.ai/provider".into()),
+            model: Some("anthropic/claude-sonnet-4".into()),
+            ..Model::default()
+        };
+        assert!(cmd_claude.is_commandcode());
+        assert_eq!(cmd_claude.upstream_protocol(), UpstreamProtocol::Messages);
+
+        let cmd_deepseek = Model {
+            name: "ds".into(),
+            base_url: Some("https://api.commandcode.ai/provider".into()),
+            model: Some("deepseek/deepseek-v4.1-flash".into()),
+            ..Model::default()
+        };
+        assert_eq!(cmd_deepseek.upstream_protocol(), UpstreamProtocol::Chat);
+
+        let explicit = Model {
+            protocol: Some("responses".into()),
+            ..cmd_claude
+        };
+        assert_eq!(explicit.upstream_protocol(), UpstreamProtocol::Responses);
+    }
+
+    #[test]
+    fn native_protocol_urls_use_v1_messages_and_responses() {
+        let p = entry("https://api.commandcode.ai/provider", None);
+        assert_eq!(
+            p.messages_url().as_deref(),
+            Some("https://api.commandcode.ai/provider/v1/messages")
+        );
+        assert_eq!(
+            p.responses_url().as_deref(),
+            Some("https://api.commandcode.ai/provider/v1/responses")
+        );
     }
 
     #[test]

@@ -116,9 +116,10 @@ pub fn entry(
         jigor: None,
         reasoning_effort: None,
         reasoning_effort_cap: None,
+        supports_cache_control: false,
+        protocol: None,
         reasoning_model: None,
         completion_model: None,
-        supports_cache_control: false,
     }
 }
 

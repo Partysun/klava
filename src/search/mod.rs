@@ -102,8 +102,47 @@ fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
-/// Name of the injected tool, as the model sees it.
+/// Name of the injected search tool, as the model sees it.
 pub const TOOL_NAME: &str = "web_search";
+
+/// Name of the injected page-fetch tool.
+pub const FETCH_TOOL_NAME: &str = "web_fetch";
+
+/// Add the page-fetch tool to a request if it isn't already present. Called
+/// only when a CommandCode fetch backend is configured.
+pub fn inject_fetch_tool(req: &mut openai::OpenAIRequest) -> bool {
+    let tools = req.tools.get_or_insert_with(Vec::new);
+    if tools.iter().any(|t| t.function.name == FETCH_TOOL_NAME) {
+        return false;
+    }
+    tools.push(openai::Tool {
+        tool_type: "function".to_string(),
+        function: openai::Function {
+            name: FETCH_TOOL_NAME.to_string(),
+            description: Some(
+                "Fetch a web page's content. Use this when you already have a URL and need its \
+                 text; combine with web_search when you need to find URLs first."
+                    .to_string(),
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Absolute http(s) URL to fetch."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "text", "html"],
+                        "description": "Optional response format (default markdown)."
+                    }
+                },
+                "required": ["url"]
+            }),
+        },
+    });
+    true
+}
 
 /// The search tool definition offered to the model.
 pub fn tool_definition() -> openai::Tool {
@@ -149,25 +188,112 @@ pub struct SearchCall {
     pub query: String,
 }
 
-/// The tool calls in one assistant turn, split into search calls klava owns and
-/// everything else the client owns.
+/// A page-fetch tool call the model made: its call id, URL and optional format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchCall {
+    pub id: String,
+    pub url: String,
+    pub format: Option<String>,
+}
+
+/// A klava-owned tool call (search or fetch).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnedCall {
+    Search(SearchCall),
+    Fetch(FetchCall),
+}
+
+impl OwnedCall {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Search(c) => &c.id,
+            Self::Fetch(c) => &c.id,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Search(_) => TOOL_NAME,
+            Self::Fetch(_) => FETCH_TOOL_NAME,
+        }
+    }
+
+    pub fn arguments(&self) -> Value {
+        match self {
+            Self::Search(c) => json!({ "query": c.query }),
+            Self::Fetch(c) => match &c.format {
+                Some(format) => json!({ "url": c.url, "format": format }),
+                None => json!({ "url": c.url }),
+            },
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Search(c) => !c.query.trim().is_empty(),
+            Self::Fetch(c) => !c.url.trim().is_empty(),
+        }
+    }
+}
+
+/// The tool calls in one assistant turn, split into owned calls (search /
+/// fetch) and everything else the client owns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolCallSplit {
     /// `web_search` calls, in the order the model emitted them.
     pub searches: Vec<SearchCall>,
+    /// `web_fetch` calls, in the order the model emitted them.
+    pub fetches: Vec<FetchCall>,
     /// Whether the turn also contained calls for tools klava does not own.
     pub has_other_calls: bool,
 }
 
 impl ToolCallSplit {
-    /// Whether this turn needs search execution before the model can continue.
+    /// Whether this turn needs search/fetch execution before the model can continue.
+    pub fn needs_execution(&self) -> bool {
+        !self.searches.is_empty() || !self.fetches.is_empty()
+    }
+
+    /// Whether this turn needs search execution (kept for existing callers).
     pub fn needs_search(&self) -> bool {
         !self.searches.is_empty()
     }
+
+    /// All owned calls in emission order.
+    pub fn owned_calls(&self) -> Vec<OwnedCall> {
+        let mut calls = Vec::with_capacity(self.searches.len() + self.fetches.len());
+        for s in &self.searches {
+            calls.push(OwnedCall::Search(s.clone()));
+        }
+        for f in &self.fetches {
+            calls.push(OwnedCall::Fetch(f.clone()));
+        }
+        calls
+    }
 }
 
-/// Split the tool calls of a non-streaming response into search calls and a
-/// flag for any other tools. Handles multiple search calls in one turn.
+pub(crate) fn split_fetch_call(id: &str, arguments: &str) -> FetchCall {
+    let parsed = serde_json::from_str::<Value>(arguments).ok();
+    let url = parsed
+        .as_ref()
+        .and_then(|v| v.get("url").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let format = parsed
+        .as_ref()
+        .and_then(|v| v.get("format").and_then(Value::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "markdown" | "text" | "html"));
+    FetchCall {
+        id: id.to_string(),
+        url,
+        format,
+    }
+}
+
+/// Split the tool calls of a non-streaming response into owned calls and a
+/// flag for any other tools. Handles multiple calls in one turn.
 pub fn split_tool_calls(resp: &Value) -> ToolCallSplit {
     let Some(calls) = resp
         .get("choices")
@@ -186,10 +312,6 @@ pub fn split_tool_calls(resp: &Value) -> ToolCallSplit {
             .get("function")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str);
-        if name != Some(TOOL_NAME) {
-            split.has_other_calls = true;
-            continue;
-        }
         let id = call
             .get("id")
             .and_then(Value::as_str)
@@ -200,10 +322,14 @@ pub fn split_tool_calls(resp: &Value) -> ToolCallSplit {
             .and_then(|f| f.get("arguments"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        split.searches.push(SearchCall {
-            id,
-            query: extract_query(arguments),
-        });
+        match name {
+            Some(TOOL_NAME) => split.searches.push(SearchCall {
+                id,
+                query: extract_query(arguments),
+            }),
+            Some(FETCH_TOOL_NAME) => split.fetches.push(split_fetch_call(&id, arguments)),
+            _ => split.has_other_calls = true,
+        }
     }
     split
 }
@@ -227,11 +353,9 @@ pub(crate) fn extract_query(arguments: &str) -> String {
         .unwrap_or_else(|| arguments.trim().to_string())
 }
 
-/// Append one assistant turn containing every search tool call and their
-/// results, so the next upstream request carries the search outcomes. All calls
-/// from a single model turn are grouped into one assistant message (as the chat
-/// protocol requires) followed by one `tool` message per call.
-pub fn append_search_results(req: &mut openai::OpenAIRequest, results: &[(SearchCall, String)]) {
+/// Append one assistant turn containing every owned tool call and its results,
+/// followed by one `tool` message per call.
+pub fn append_tool_results(req: &mut openai::OpenAIRequest, results: &[(OwnedCall, String)]) {
     if results.is_empty() {
         return;
     }
@@ -239,11 +363,11 @@ pub fn append_search_results(req: &mut openai::OpenAIRequest, results: &[(Search
     let tool_calls = results
         .iter()
         .map(|(call, _)| openai::ToolCall {
-            id: call.id.clone(),
+            id: call.id().to_string(),
             call_type: "function".to_string(),
             function: openai::FunctionCall {
-                name: TOOL_NAME.to_string(),
-                arguments: json!({ "query": call.query }).to_string(),
+                name: call.name().to_string(),
+                arguments: call.arguments().to_string(),
             },
         })
         .collect();
@@ -262,11 +386,20 @@ pub fn append_search_results(req: &mut openai::OpenAIRequest, results: &[(Search
             role: "tool".to_string(),
             content: Some(openai::MessageContent::Text(result.clone())),
             tool_calls: None,
-            tool_call_id: Some(call.id.clone()),
+            tool_call_id: Some(call.id().to_string()),
             name: None,
             extra: Default::default(),
         });
     }
+}
+
+/// Convenience wrapper preserving the original search-only signature.
+pub fn append_search_results(req: &mut openai::OpenAIRequest, results: &[(SearchCall, String)]) {
+    let owned: Vec<(OwnedCall, String)> = results
+        .iter()
+        .map(|(call, result)| (OwnedCall::Search(call.clone()), result.clone()))
+        .collect();
+    append_tool_results(req, &owned);
 }
 
 /// Append a single search tool call and its result. Convenience wrapper around
@@ -362,6 +495,25 @@ pub async fn resolve_settings(
     } else {
         tuned
     }
+}
+
+/// Fetch one URL through the configured CommandCode `/v1/web-fetch` route.
+pub async fn execute_fetch(
+    client: &Client,
+    config: &Config,
+    url: &str,
+    format: Option<&str>,
+) -> Result<String> {
+    let search = config.commandcode_search_config().ok_or_else(|| {
+        Error::Internal(
+            "Web fetch is not configured. Add a CommandCode search model or set \
+             COMMANDCODE_API_KEY."
+                .to_string(),
+        )
+    })?;
+    klava_wire::search::commandcode::fetch(client, &search.fetch_url, &search.key, url, format)
+        .await
+        .map_err(Error::Upstream)
 }
 
 /// Run one search through the active provider and return its rendered result.
@@ -653,6 +805,66 @@ mod tests {
             .map(|t| t.function.name.as_str())
             .collect();
         assert_eq!(names, vec!["read_file", TOOL_NAME]);
+    }
+
+    #[test]
+    fn inject_fetch_tool_adds_once_alongside_search() {
+        let mut req = empty_request();
+        assert!(inject_tool(&mut req));
+        assert!(inject_fetch_tool(&mut req));
+        let names: Vec<&str> = req
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        assert_eq!(names, vec![TOOL_NAME, FETCH_TOOL_NAME]);
+        assert!(!inject_fetch_tool(&mut req));
+        assert!(!inject_tool(&mut req));
+    }
+
+    #[test]
+    fn split_tool_calls_handles_fetch_and_mixed_owned_calls() {
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [
+                        {"id": "a", "type": "function", "function": {"name": "web_search", "arguments": "{\"query\":\"one\"}"}},
+                        {"id": "b", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/page\",\"format\":\"text\"}"}},
+                        {"id": "c", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/x\",\"format\":\"weird\"}"}}
+                    ]
+                }
+            }]
+        });
+        let split = split_tool_calls(&resp);
+        assert_eq!(split.searches.len(), 1);
+        assert_eq!(split.fetches.len(), 2);
+        assert_eq!(split.fetches[0].url, "https://example.test/page");
+        assert_eq!(split.fetches[0].format.as_deref(), Some("text"));
+        assert_eq!(split.fetches[1].format, None);
+        assert!(!split.has_other_calls);
+        assert!(split.needs_execution());
+
+        let mut req = empty_request();
+        let results = vec![
+            (
+                OwnedCall::Search(split.searches[0].clone()),
+                "search result".to_string(),
+            ),
+            (
+                OwnedCall::Fetch(split.fetches[0].clone()),
+                "page body".to_string(),
+            ),
+        ];
+        append_tool_results(&mut req, &results);
+        let assistant = &req.messages[0];
+        let calls = assistant.tool_calls.as_ref().unwrap();
+        assert_eq!(calls[0].function.name, TOOL_NAME);
+        assert_eq!(calls[1].function.name, FETCH_TOOL_NAME);
+        assert!(calls[1].function.arguments.contains("https://example.test/page"));
+        assert_eq!(req.messages[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(req.messages[2].tool_call_id.as_deref(), Some("b"));
     }
 
     #[test]

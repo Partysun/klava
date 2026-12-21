@@ -126,6 +126,10 @@ available. Without a gateway it can run directly:
 
 - **CommandCode**: uses the same model entry's key and
   `https://api.commandcode.ai/v1/web-search` (Exa-backed);
+- **Web fetch**: when a CommandCode search key is configured, the CLI also
+  injects a `web_fetch` tool (`url`, optional `format`) and executes it through
+  CommandCode's `/v1/web-fetch` route (`COMMANDCODE_WEB_FETCH_URL` overrides the
+  derived URL). Results are fed back to the model in the same search loop;
 - **OpenRouter**: sends the search plugin to the OpenRouter model itself;
 - **Yandex**: uses `YANDEX_SEARCH_API_KEY` + `YANDEX_FOLDER_ID` (or the
   `search_yandex_*` config fields) against Yandex Search API v2.
@@ -360,6 +364,16 @@ Anthropic `cache_control` hints from `/v1/messages` requests into the converted
 Chat Completions text content parts. Leave it off (default) for ordinary
 OpenAI-compatible endpoints that reject unknown content-part fields; enable it
 for OpenRouter/Anthropic-compatible gateways that understand the hints.
+
+Notice: `protocol = "messages"` or `protocol = "responses"` on a `[[models]]`
+entry makes klava forward a matching client request (`/v1/messages` or
+`/v1/responses`) to the provider's native `/v1/messages` or `/v1/responses`
+endpoint unchanged (only `model` is switched to the upstream id) instead of
+translating it to Chat Completions. CommandCode entries whose upstream model id
+contains `claude` select `messages` automatically. A client API whose shape
+does not match the entry's protocol returns `400 unsupported_feature`; native
+forwarding is also skipped when extensions are installed (they operate on the
+normalized OpenAI payload). Default is `chat`.
 
 Notice: klava model names may start with `~`, which the shell expands. Quote
 them on the command line: `klava providers set '~deepseek/deepseek-flash-latest'`.

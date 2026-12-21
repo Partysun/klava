@@ -368,7 +368,49 @@ mod integration_tests {
 
     /// Spawn the fake upstream and return its bound port.
     async fn spawn_fake_upstream(mode: FakeMode, log: Arc<Mutex<Vec<Value>>>) -> u16 {
-        let app = Router::new().route(
+        let log_messages = log.clone();
+        let log_responses = log.clone();
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(move |req: HttpRequest<Body>| {
+                    let log = log_messages.clone();
+                    async move {
+                        let body = to_bytes(req.into_body(), 8 * 1024 * 1024).await.unwrap();
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        log.lock().unwrap().push(v);
+                        json_response(&json!({
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "up-model",
+                            "content": [{"type": "text", "text": "hi"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 1, "output_tokens": 1}
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |req: HttpRequest<Body>| {
+                    let log = log_responses.clone();
+                    async move {
+                        let body = to_bytes(req.into_body(), 8 * 1024 * 1024).await.unwrap();
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        log.lock().unwrap().push(v);
+                        json_response(&json!({
+                            "id": "resp_1",
+                            "object": "response",
+                            "status": "completed",
+                            "model": "up-model",
+                            "output": [],
+                            "usage": {"input_tokens": 1, "output_tokens": 1}
+                        }))
+                    }
+                }),
+            )
+            .route(
             "/v1/chat/completions",
             post(move |req: HttpRequest<Body>| {
                 let log = log.clone();
@@ -636,6 +678,109 @@ mod integration_tests {
     /// Build the klava router pointed at `base_url`.
     fn build_proxy(base_url: &str) -> Router {
         build_proxy_opts(base_url, false)
+    }
+
+    /// Build the klava router pointed at `base_url` with one entry whose
+    /// upstream protocol is set explicitly.
+    fn build_proxy_protocol(base_url: &str, protocol: &str) -> Router {
+        let config = Arc::new(Config {
+            port: 0,
+            verbose: false,
+            enable_token_stats: false,
+            completion_model: Some("completion-model".to_string()),
+            models: vec![ProviderConfig {
+                name: "completion-model".to_string(),
+                provider_type: ProviderType::OpenAICompatible,
+                base_url: Some(base_url.to_string()),
+                model: Some("up-model".to_string()),
+                protocol: Some(protocol.to_string()),
+                api_key: Some("test-key".to_string()),
+                ..ProviderConfig::default()
+            }],
+            enable_websearch: false,
+            search_decide: false,
+            ..Config::default()
+        });
+        let client = reqwest::Client::new();
+        let cors = create_cors_layer();
+        let chain = Arc::new(HookChain::new());
+        create_app(config, client, cors, chain)
+    }
+
+    #[tokio::test]
+    async fn native_messages_protocol_forwards_raw_fields_and_restores_model() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_fake_upstream(FakeMode::ChatJson, log.clone()).await;
+        let app = build_proxy_protocol(&format!("http://127.0.0.1:{port}"), "messages");
+        let body = json!({
+            "model": "completion-model",
+            "max_tokens": 16,
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "hi",
+                    "cache_control": {"type": "ephemeral"}
+                }]
+            }],
+            "tools": [{"type": "computer_20241022", "name": "computer", "display_width_px": 1024}]
+        });
+        let (status, text) = send(&app, "POST", "/v1/messages", body).await;
+        assert_eq!(status, 200, "{text}");
+        let resp: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(resp["id"], "msg_1");
+        assert_eq!(resp["model"], "completion-model");
+
+        let logged = log.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(logged["model"], "up-model");
+        // Native protocol forwards fields Chat translation would reject/drop.
+        assert_eq!(
+            logged["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(logged["tools"][0]["type"], "computer_20241022");
+        // No Chat translation-added tool.
+        assert!(logged.get("plugins").is_none());
+    }
+
+    #[tokio::test]
+    async fn native_responses_protocol_preserves_stateful_fields() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_fake_upstream(FakeMode::ChatJson, log.clone()).await;
+        let app = build_proxy_protocol(&format!("http://127.0.0.1:{port}"), "responses");
+        let body = json!({
+            "model": "completion-model",
+            "stream": false,
+            "input": "hi",
+            "previous_response_id": "resp_prev",
+            "tools": [{"type": "web_search"}]
+        });
+        let (status, text) = send(&app, "POST", "/v1/responses", body).await;
+        assert_eq!(status, 200, "{text}");
+        let resp: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(resp["id"], "resp_1");
+        assert_eq!(resp["model"], "completion-model");
+
+        let logged = log.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(logged["model"], "up-model");
+        assert_eq!(logged["previous_response_id"], "resp_prev");
+        assert_eq!(logged["tools"][0]["type"], "web_search");
+    }
+
+    #[tokio::test]
+    async fn protocol_mismatch_is_reported_explicitly() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_fake_upstream(FakeMode::ChatJson, log.clone()).await;
+        let app = build_proxy_protocol(&format!("http://127.0.0.1:{port}"), "messages");
+        let body = json!({
+            "model": "completion-model",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (status, text) = send(&app, "POST", "/v1/chat/completions", body).await;
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("unsupported_feature"), "{text}");
     }
 
     /// Build the klava router with web search toggled. The fake provider is

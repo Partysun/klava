@@ -62,6 +62,25 @@ pub fn for_entry(entry: &Model, incoming: Option<&str>, req: &OpenAIRequest) -> 
     (entry.is_commandcode() || entry.is_klava()).then(|| resolve(incoming, req))
 }
 
+/// Session header for a native (raw JSON) Messages/Responses request body.
+pub fn for_entry_body(
+    entry: &Model,
+    incoming: Option<&str>,
+    body: &serde_json::Value,
+) -> Option<String> {
+    (entry.is_commandcode() || entry.is_klava()).then(|| {
+        incoming.and_then(valid).unwrap_or_else(|| {
+            let anchor = session::anchor_from_body(body).unwrap_or_else(|| {
+                format!(
+                    "model:{}",
+                    body.get("model").and_then(|v| v.as_str()).unwrap_or("")
+                )
+            });
+            stable_id(&anchor)
+        })
+    })
+}
+
 /// Insert a session header into a `HeaderMap`.
 pub fn insert_header(headers: &mut reqwest::header::HeaderMap, value: &str) {
     if let Ok(val) = reqwest::header::HeaderValue::from_str(value) {

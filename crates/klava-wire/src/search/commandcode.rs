@@ -146,9 +146,111 @@ async fn search_once(
     Ok(parse_results(&value))
 }
 
+/// Extract the fetched content from CommandCode's `/v1/web-fetch` answer.
+/// Supports the known wrapper keys and falls back to the raw text/JSON.
+pub fn parse_fetch_response(bytes: &[u8]) -> String {
+    fn pick(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(map) => {
+                for key in ["content", "markdown", "text", "html", "result"] {
+                    if let Some(s) = map.get(key).and_then(Value::as_str) {
+                        return Some(s.to_string());
+                    }
+                }
+                if let Some(data) = map.get("data") {
+                    if let Some(found) = pick(data) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => pick(&value).unwrap_or_else(|| value.to_string()),
+        Err(_) => String::from_utf8_lossy(bytes).trim().to_string(),
+    }
+}
+
+/// Fetch one URL through CommandCode's `/v1/web-fetch` route.
+pub async fn fetch(
+    client: &reqwest::Client,
+    url_endpoint: &str,
+    key: &str,
+    url: &str,
+    format: Option<&str>,
+) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("web_fetch url is required".to_string());
+    }
+    if key.trim().is_empty() {
+        return Err("CommandCode web-fetch key is not configured".to_string());
+    }
+    let mut body = json!({ "url": url });
+    if let Some(format) = format.filter(|f| !f.trim().is_empty()) {
+        body["format"] = json!(format.trim());
+    }
+    for attempt in 0..ATTEMPTS {
+        let resp = client
+            .post(url_endpoint)
+            .timeout(std::time::Duration::from_secs(30))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("transport: {e}"));
+        let result = match resp {
+            Ok(resp) => {
+                let status = resp.status();
+                match resp.bytes().await {
+                    Ok(bytes) if status.is_success() => Ok(parse_fetch_response(&bytes)),
+                    Ok(bytes) => Err(format!(
+                        "http {status}: {}",
+                        String::from_utf8_lossy(&bytes)
+                            .chars()
+                            .take(512)
+                            .collect::<String>()
+                    )),
+                    Err(e) => Err(format!("read: {e}")),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(content) => return Ok(content),
+            Err(e) if attempt + 1 < ATTEMPTS && retryable(&e) => {
+                tracing::warn!(
+                    "web fetch: CommandCode transient failure ({e}); retry {}/{ATTEMPTS}",
+                    attempt + 1
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("CommandCode web fetch failed".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_fetch_content_shapes() {
+        assert_eq!(
+            parse_fetch_response(br#"{"content":"hello"}"#),
+            "hello"
+        );
+        assert_eq!(
+            parse_fetch_response(br##"{"data":{"markdown":"# Title"}}"##),
+            "# Title"
+        );
+        assert_eq!(parse_fetch_response(b"plain body"), "plain body");
+        assert!(parse_fetch_response(br#"{"other":1}"#).contains("other"));
+    }
 
     #[test]
     fn parses_results_and_skips_url_less_entries() {

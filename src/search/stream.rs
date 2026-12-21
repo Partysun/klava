@@ -21,8 +21,9 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::models::openai;
 use crate::search::{
-    SearchCall, TOOL_NAME, append_search_results, execute_with_session, extract_query, inject_tool,
-    resolve_settings, user_context,
+    FETCH_TOOL_NAME, OwnedCall, SearchCall, TOOL_NAME, append_tool_results, execute_fetch,
+    execute_with_session, extract_query, inject_fetch_tool, inject_tool, resolve_settings,
+    split_fetch_call, user_context,
 };
 use async_stream::stream;
 use bytes::Bytes;
@@ -66,6 +67,9 @@ pub fn drive(
     let user_context = user_context(&openai_req);
     Box::pin(stream! {
         inject_tool(&mut openai_req);
+        if config.commandcode_search_config().is_some() {
+            inject_fetch_tool(&mut openai_req);
+        }
 
         let mut rounds = 0usize;
         let mut response = Some(first_response);
@@ -148,55 +152,86 @@ pub fn drive(
             }
 
             // ---- Classify the round ----
-            let searches: Vec<SearchCall> = tool_acc
-                .iter()
-                .filter(|(_, (_, name, _))| name == TOOL_NAME)
-                .map(|(_, (id, _, args))| SearchCall {
-                    id: id.clone(),
-                    query: extract_query(args),
-                })
-                .collect();
-            let has_other = tool_acc.values().any(|(_, name, _)| name != TOOL_NAME);
+            let mut owned_calls: Vec<OwnedCall> = Vec::new();
+            let mut has_other = false;
+            for (id, name, args) in tool_acc.values() {
+                match name.as_str() {
+                    TOOL_NAME => owned_calls.push(OwnedCall::Search(SearchCall {
+                        id: id.clone(),
+                        query: extract_query(args),
+                    })),
+                    FETCH_TOOL_NAME => owned_calls.push(OwnedCall::Fetch(split_fetch_call(
+                        id, args,
+                    ))),
+                    _ => has_other = true,
+                }
+            }
 
-            let can_search = !searches.is_empty()
+            let can_search = !owned_calls.is_empty()
                 && !has_other
                 && rounds < MAX_SEARCH_ROUNDS
-                && searches.iter().all(|c| !c.query.trim().is_empty());
+                && owned_calls.iter().all(|call| call.is_valid());
 
             if can_search {
-                // Execute the searches and re-request; the buffered tool-call
-                // deltas and this round's finish chunk are never forwarded.
+                // Execute the searches/fetches and re-request; the buffered
+                // tool-call deltas and this round's finish chunk are never
+                // forwarded.
                 rounds += 1;
-                let mut results: Vec<(SearchCall, String)> = Vec::new();
-                for call in &searches {
-                    let settings =
-                        resolve_settings(&config, &call.query, user_context.as_deref()).await;
-                    tracing::info!(
-                        "Web search [{}]: query={:?} engine={} context={} max_results={}",
-                        rounds,
-                        call.query,
-                        settings.engine.as_str(),
-                        settings.context.as_str(),
-                        settings.max_results
-                    );
-                    let result = match execute_with_session(
-                        &client,
-                        &config,
-                        &call.query,
-                        &settings,
-                        session_id.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(e) => {
-                            tracing::warn!("Web search failed: {e}");
-                            format!("Web search failed: {e}")
+                let mut results: Vec<(OwnedCall, String)> = Vec::new();
+                for call in &owned_calls {
+                    let result = match call {
+                        OwnedCall::Search(call) => {
+                            let settings = resolve_settings(
+                                &config,
+                                &call.query,
+                                user_context.as_deref(),
+                            )
+                            .await;
+                            tracing::info!(
+                                "Web search [{}]: query={:?} engine={} context={} max_results={}",
+                                rounds,
+                                call.query,
+                                settings.engine.as_str(),
+                                settings.context.as_str(),
+                                settings.max_results
+                            );
+                            match execute_with_session(
+                                &client,
+                                &config,
+                                &call.query,
+                                &settings,
+                                session_id.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(e) => {
+                                    tracing::warn!("Web search failed: {e}");
+                                    format!("Web search failed: {e}")
+                                }
+                            }
+                        }
+                        OwnedCall::Fetch(call) => {
+                            tracing::info!("Web fetch [{}]: url={:?}", rounds, call.url);
+                            match execute_fetch(
+                                &client,
+                                &config,
+                                &call.url,
+                                call.format.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(e) => {
+                                    tracing::warn!("Web fetch failed: {e}");
+                                    format!("Web fetch failed: {e}")
+                                }
+                            }
                         }
                     };
                     results.push((call.clone(), result));
                 }
-                append_search_results(&mut openai_req, &results);
+                append_tool_results(&mut openai_req, &results);
                 continue;
             }
 
@@ -386,7 +421,7 @@ fn frame_is_search_only(raw: &[u8], tool_acc: &HashMap<usize, (String, String, S
         };
         tool_acc
             .get(&index)
-            .map(|(_, name, _)| name == TOOL_NAME)
+            .map(|(_, name, _)| name == TOOL_NAME || name == FETCH_TOOL_NAME)
             .unwrap_or(false)
     })
 }

@@ -89,8 +89,30 @@ impl ModelRoute {
         value
     }
 
+    /// Same as [`Self::restore`], including Anthropic `message.model` and
+    /// Responses `response.model` on native-protocol payloads.
+    fn restore_native(&self, mut value: Value) -> Value {
+        if self.client_model.is_empty() {
+            return value;
+        }
+        if let Some(obj) = value.as_object_mut() {
+            if obj.get("model").and_then(Value::as_str).is_some() {
+                obj.insert("model".to_string(), json!(self.client_model));
+            }
+            for key in ["message", "response"] {
+                if let Some(nested) = obj.get_mut(key).and_then(Value::as_object_mut)
+                    && nested.get("model").and_then(Value::as_str).is_some()
+                {
+                    nested.insert("model".to_string(), json!(self.client_model));
+                }
+            }
+        }
+        value
+    }
+
     /// Same as [`Self::restore`], for OpenAI SSE text (best effort: each
-    /// `data:` event that carries a `model` field is rewritten).
+    /// `data:` event that carries a `model` field is rewritten, including
+    /// nested `message.model` / `response.model`).
     fn restore_sse(&self, bytes: Bytes) -> Bytes {
         if self.client_model.is_empty() {
             return bytes;
@@ -104,11 +126,24 @@ impl ModelRoute {
             if let Some(payload) = trimmed.strip_prefix("data: ")
                 && let Ok(mut chunk) = serde_json::from_str::<Value>(payload.trim())
                 && let Some(obj) = chunk.as_object_mut()
-                && obj.get("model").and_then(Value::as_str).is_some()
             {
-                obj.insert("model".to_string(), json!(self.client_model));
-                out.push_str(&format!("data: {chunk}\n"));
-                continue;
+                let mut changed = false;
+                if obj.get("model").and_then(Value::as_str).is_some() {
+                    obj.insert("model".to_string(), json!(self.client_model));
+                    changed = true;
+                }
+                for key in ["message", "response"] {
+                    if let Some(nested) = obj.get_mut(key).and_then(Value::as_object_mut)
+                        && nested.get("model").and_then(Value::as_str).is_some()
+                    {
+                        nested.insert("model".to_string(), json!(self.client_model));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    out.push_str(&format!("data: {chunk}\n"));
+                    continue;
+                }
             }
             out.push_str(line);
         }
@@ -212,6 +247,36 @@ pub async fn proxy_anthropic(
     // Resolve the route before the transform so provider capabilities like
     // `supports_cache_control` can shape the converted payload.
     let route = ModelRoute::new(&config, &anthropic_req.model, is_reasoning)?;
+    // Native Anthropic Messages upstream: forward the raw payload untouched
+    // (server tools, cache hints, documents, new fields) when the entry
+    // speaks /v1/messages. Extensions need the normalized OpenAI payload, so
+    // fall back to the translated path when any are installed.
+    if route.entry.upstream_protocol() == crate::providers::UpstreamProtocol::Messages
+        && extensions.is_empty()
+    {
+        let raw: Value = serde_json::from_slice(&body_bytes)?;
+        return proxy_native_request(
+            &client,
+            &config,
+            &hook_chain,
+            &route,
+            raw,
+            crate::providers::UpstreamProtocol::Messages,
+            is_streaming,
+            session_id.as_deref(),
+            false,
+        )
+        .await;
+    }
+    if route.entry.upstream_protocol() != crate::providers::UpstreamProtocol::Chat {
+        return Err(Error::Transform(format!(
+            "unsupported_feature: model '{}' is configured for upstream protocol '{}'; \
+             use the matching client API (/v1/{}), not /v1/chat/completions",
+            route.entry.name,
+            route.entry.upstream_protocol().as_str(),
+            route.entry.upstream_protocol().as_str()
+        )));
+    }
     let openai_req = anthropic_to_openai_with_options(
         anthropic_req,
         None,
@@ -357,6 +422,15 @@ pub async fn proxy_openai(
         &openai_req.model,
         openai_request_is_reasoning(&openai_req),
     )?;
+    if route.entry.upstream_protocol() != crate::providers::UpstreamProtocol::Chat {
+        return Err(Error::Transform(format!(
+            "unsupported_feature: model '{}' is configured for upstream protocol '{}'; \
+             use the matching client API (/v1/{}), not /v1/chat/completions",
+            route.entry.name,
+            route.entry.upstream_protocol().as_str(),
+            route.entry.upstream_protocol().as_str()
+        )));
+    }
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
     tracing::debug!(
@@ -683,6 +757,9 @@ async fn proxy_streaming_search(
     session_id: Option<&str>,
 ) -> Result<Response> {
     search::inject_tool(&mut openai_req);
+    if config.commandcode_search_config().is_some() {
+        search::inject_fetch_tool(&mut openai_req);
+    }
     let model = if route.client_model.is_empty() {
         openai_req.model.clone()
     } else {
@@ -722,6 +799,76 @@ async fn proxy_streaming_search(
     };
     let _ = responses_req;
     Ok(build_sse_response(converted))
+}
+
+/// Forward a native Anthropic Messages or OpenAI Responses request upstream
+/// unchanged (only `model` is switched to the entry's upstream id). Used when
+/// the selected model entry's protocol matches the client API.
+#[allow(clippy::too_many_arguments)]
+async fn proxy_native_request(
+    client: &Client,
+    config: &Config,
+    hook_chain: &HookChain,
+    route: &ModelRoute,
+    mut value: Value,
+    protocol: crate::providers::UpstreamProtocol,
+    is_streaming: bool,
+    session_id: Option<&str>,
+    run_request_hooks: bool,
+) -> Result<Response> {
+    if run_request_hooks && hook_chain.runs_hooks(HookStage::RequestReceived) {
+        value = hook_chain.execute(HookStage::RequestReceived, value, config)?;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("model".to_string(), json!(route.upstream_model()));
+    }
+    let url = match protocol {
+        crate::providers::UpstreamProtocol::Messages => route.entry.messages_url(),
+        crate::providers::UpstreamProtocol::Responses => route.entry.responses_url(),
+        crate::providers::UpstreamProtocol::Chat => route.entry.chat_completions_url(),
+    }
+    .ok_or_else(|| Error::Internal(format!("model '{}' has no base URL", route.entry.name)))?;
+
+    let mut builder = client.post(&url).json(&value);
+    if let Some(sid) = crate::session::for_entry_body(&route.entry, session_id, &value) {
+        builder = builder.header(crate::session::HEADER, sid);
+    }
+    if url.contains("openrouter") {
+        builder = builder
+            .header("X-OpenRouter-Title", "Klava")
+            .header("X-OpenRouter-Categories", "cli-agent-proxy");
+    }
+    if let Some(headers) = route.entry.get_auth_headers(config).await? {
+        builder = builder.headers(headers);
+    }
+    let response = builder.send().await.map_err(|e| {
+        Error::Upstream(format!(
+            "Failed to send native request to upstream ({url}): {e} — check provider connectivity with `klava check`"
+        ))
+    })?;
+    if !response.status().is_success() {
+        return Err(handle_upstream_error(response).await);
+    }
+    tracing::debug!(
+        "Native {} request to {} for model {}",
+        protocol.as_str(),
+        url,
+        route.upstream_model()
+    );
+    if is_streaming {
+        let stream = response.bytes_stream();
+        let route = route.clone();
+        let upstream = stream.map(move |result| {
+            result
+                .map(|bytes| route.restore_sse(bytes))
+                .map_err(Error::Http)
+        });
+        return Ok(build_sse_response(upstream));
+    }
+    let value: Value = response.json().await?;
+    let data = route.restore_native(value);
+    let resp = hook_chain.execute(HookStage::BeforeResponse, data, config)?;
+    Ok(Json(resp).into_response())
 }
 
 /// Answer a Claude Code WebSearch sub-request with native Anthropic blocks.
@@ -811,6 +958,9 @@ async fn proxy_with_search(
     session_id: Option<&str>,
 ) -> Result<Response> {
     search::inject_tool(&mut openai_req);
+    if config.commandcode_search_config().is_some() {
+        search::inject_fetch_tool(&mut openai_req);
+    }
     // The user's own wording for this turn, so an explicit "use Yandex" is
     // not lost when the harness model rewrites the search query.
     let user_context = search::user_context(&openai_req);
@@ -829,7 +979,7 @@ async fn proxy_with_search(
         let value: Value = response.json().await?;
 
         let split = search::split_tool_calls(&value);
-        if !split.needs_search() {
+        if !split.needs_execution() {
             return render_final(
                 route.restore(value),
                 format,
@@ -841,17 +991,17 @@ async fn proxy_with_search(
         }
 
         // Other tools in the same turn belong to the client. klava runs its
-        // searches, drops its own calls, and hands the rest back so the client
-        // can answer them — the model's turn is not re-run.
+        // searches/fetches, drops its own calls, and hands the rest back so the
+        // client can answer them — the model's turn is not re-run.
         let other_calls_present = split.has_other_calls;
 
-        let searches: Vec<_> = split
-            .searches
+        let owned_calls: Vec<search::OwnedCall> = split
+            .owned_calls()
             .into_iter()
-            .filter(|call| !call.query.trim().is_empty())
+            .filter(|call| call.is_valid())
             .collect();
 
-        if rounds >= MAX_SEARCH_ROUNDS || searches.is_empty() {
+        if rounds >= MAX_SEARCH_ROUNDS || owned_calls.is_empty() {
             // Give up on searching: hand the model's text back without the
             // unresolved tool call so the client isn't left with a dangling
             // call it has no definition for.
@@ -866,38 +1016,59 @@ async fn proxy_with_search(
         }
         rounds += 1;
 
-        let mut results: Vec<(search::SearchCall, String)> = Vec::with_capacity(searches.len());
-        for call in searches {
-            let settings =
-                search::resolve_settings(config, &call.query, user_context.as_deref()).await;
-            tracing::info!(
-                "Web search [{}]: query={:?} engine={} context={} max_results={}",
-                rounds,
-                call.query,
-                settings.engine.as_str(),
-                settings.context.as_str(),
-                settings.max_results
-            );
-
-            let result = match search::execute_with_session(
-                client,
-                config,
-                &call.query,
-                &settings,
-                session_id,
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(e) => {
-                    tracing::warn!("Web search failed: {e}");
-                    format!("Web search failed: {e}")
+        let mut results: Vec<(search::OwnedCall, String)> = Vec::with_capacity(owned_calls.len());
+        for call in &owned_calls {
+            let result = match call {
+                search::OwnedCall::Search(call) => {
+                    let settings =
+                        search::resolve_settings(config, &call.query, user_context.as_deref())
+                            .await;
+                    tracing::info!(
+                        "Web search [{}]: query={:?} engine={} context={} max_results={}",
+                        rounds,
+                        call.query,
+                        settings.engine.as_str(),
+                        settings.context.as_str(),
+                        settings.max_results
+                    );
+                    match search::execute_with_session(
+                        client,
+                        config,
+                        &call.query,
+                        &settings,
+                        session_id,
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(e) => {
+                            tracing::warn!("Web search failed: {e}");
+                            format!("Web search failed: {e}")
+                        }
+                    }
+                }
+                search::OwnedCall::Fetch(call) => {
+                    tracing::info!("Web fetch [{}]: url={:?}", rounds, call.url);
+                    match search::execute_fetch(
+                        client,
+                        config,
+                        &call.url,
+                        call.format.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(e) => {
+                            tracing::warn!("Web fetch failed: {e}");
+                            format!("Web fetch failed: {e}")
+                        }
+                    }
                 }
             };
-            results.push((call, result));
+            results.push((call.clone(), result));
         }
 
-        search::append_search_results(&mut openai_req, &results);
+        search::append_tool_results(&mut openai_req, &results);
 
         if other_calls_present {
             // The client must answer its own tools; return the model's turn
@@ -941,6 +1112,10 @@ fn strip_search_call(mut value: Value) -> Value {
         return value;
     };
 
+    let ours = [
+        Some(crate::search::TOOL_NAME),
+        Some(crate::search::FETCH_TOOL_NAME),
+    ];
     let remaining: Vec<Value> = message
         .get("tool_calls")
         .and_then(Value::as_array)
@@ -948,10 +1123,12 @@ fn strip_search_call(mut value: Value) -> Value {
             calls
                 .iter()
                 .filter(|call| {
-                    call.get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                        != Some(crate::search::TOOL_NAME)
+                    !ours.contains(
+                        &call
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str),
+                    )
                 })
                 .cloned()
                 .collect()
@@ -964,7 +1141,7 @@ fn strip_search_call(mut value: Value) -> Value {
         if message.get("content").is_none_or(Value::is_null) {
             message.insert(
                 "content".to_string(),
-                Value::String("I couldn't retrieve web results for that query.".to_string()),
+                Value::String("I couldn't retrieve the requested web results.".to_string()),
             );
         }
     } else {
@@ -1205,6 +1382,39 @@ pub async fn proxy_responses(
 ) -> Result<Response> {
     let session_id = crate::session::from_headers(request.headers());
     let body_bytes = read_body_bytes(request).await?;
+    // Native OpenAI Responses upstream: decide on the raw JSON before typed
+    // parsing/translation so new Responses fields survive untouched. Only when
+    // no extensions are installed (they expect the normalized OpenAI payload).
+    if extensions.is_empty()
+        && let Ok(raw) = serde_json::from_slice::<Value>(&body_bytes)
+        && let Some(raw_model) = raw.get("model").and_then(Value::as_str)
+    {
+        let raw_reasoning = raw
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .is_some_and(|e| !matches!(e, "none" | "minimal"));
+        if let Ok(route) = ModelRoute::new(&config, raw_model, raw_reasoning)
+            && route.entry.upstream_protocol() == crate::providers::UpstreamProtocol::Responses
+        {
+            let is_streaming = raw
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return proxy_native_request(
+                &client,
+                &config,
+                &hook_chain,
+                &route,
+                raw,
+                crate::providers::UpstreamProtocol::Responses,
+                is_streaming,
+                session_id.as_deref(),
+                true,
+            )
+            .await;
+        }
+    }
     let responses_req: crate::models::responses::ResponsesRequest =
         serde_json::from_slice(&body_bytes)?;
 
@@ -1242,6 +1452,15 @@ pub async fn proxy_responses(
 
     // Route on the model the client sent (see `proxy_openai`).
     let route = ModelRoute::new(&config, &openai_req.model, is_reasoning)?;
+    if route.entry.upstream_protocol() != crate::providers::UpstreamProtocol::Chat {
+        return Err(Error::Transform(format!(
+            "unsupported_feature: model '{}' is configured for upstream protocol '{}'; \
+             use the matching client API (/v1/{}), not /v1/responses",
+            route.entry.name,
+            route.entry.upstream_protocol().as_str(),
+            route.entry.upstream_protocol().as_str()
+        )));
+    }
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
 

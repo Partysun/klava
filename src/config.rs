@@ -177,6 +177,8 @@ pub struct CommandCodeSearchConfig {
     pub key: String,
     /// Full `/v1/web-search` URL.
     pub url: String,
+    /// Full `/v1/web-fetch` URL (derived from the search URL or default).
+    pub fetch_url: String,
     /// Model entry used to synthesize the answer. It is normally the same
     /// CommandCode entry that supplied the key.
     pub synthesis: Model,
@@ -1049,12 +1051,24 @@ impl Config {
             .or_else(|| env_nonempty("COMMANDCODE_WEB_SEARCH_URL"))
             .or_else(|| entry.and_then(commandcode_web_search_url))
             .unwrap_or_else(|| "https://api.commandcode.ai/v1/web-search".to_string());
+        let fetch_url = env_nonempty("COMMANDCODE_WEB_FETCH_URL").unwrap_or_else(|| {
+            if let Some(base) = url.strip_suffix("/web-search") {
+                format!("{base}/web-fetch")
+            } else if let Ok(parsed) = reqwest::Url::parse(&url) {
+                let host = parsed.host_str().map(|h| format!("{}://{}", parsed.scheme(), h));
+                host.map(|h| format!("{h}/v1/web-fetch"))
+                    .unwrap_or_else(|| "https://api.commandcode.ai/v1/web-fetch".to_string())
+            } else {
+                "https://api.commandcode.ai/v1/web-fetch".to_string()
+            }
+        });
         let synthesis = entry
             .cloned()
             .or_else(|| self.native_search_entry().cloned())?;
         Some(CommandCodeSearchConfig {
             key,
             url,
+            fetch_url,
             synthesis,
         })
     }

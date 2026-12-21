@@ -135,6 +135,12 @@ pub struct Model {
     /// it for OpenRouter/Anthropic-compatible gateways that understand them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub supports_cache_control: bool,
+    /// Upstream protocol override: `chat` (default OpenAI Chat Completions),
+    /// `messages` (Anthropic Messages) or `responses` (OpenAI Responses).
+    /// When unset, CommandCode entries with a Claude model id automatically
+    /// use `messages`; everything else defaults to `chat`.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "upstream_protocol")]
+    pub protocol: Option<String>,
 
     // ---- Legacy fields (pre-`[[models]]` `[[providers]]` only) ------------
     // Read for migration and cleared when the config is rewritten; never
@@ -147,12 +153,58 @@ pub struct Model {
     pub completion_model: Option<String>,
 }
 
+/// Upstream wire protocol for one model entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamProtocol {
+    Chat,
+    Messages,
+    Responses,
+}
+
+impl UpstreamProtocol {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "chat" | "chat-completions" | "chat_completions" | "openai" => Some(Self::Chat),
+            "messages" | "anthropic" | "anthropic-messages" => Some(Self::Messages),
+            "responses" | "openai-responses" => Some(Self::Responses),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Messages => "messages",
+            Self::Responses => "responses",
+        }
+    }
+}
+
 impl Model {
     /// A minimal OpenAI-compatible entry (used by tests and the wizard).
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
             ..Self::default()
+        }
+    }
+
+    /// Resolved upstream protocol for this entry. Explicit `protocol` wins;
+    /// otherwise CommandCode Claude models use Anthropic Messages and every
+    /// other entry keeps the original Chat Completions default.
+    pub fn upstream_protocol(&self) -> UpstreamProtocol {
+        if let Some(protocol) = self.protocol.as_deref().and_then(UpstreamProtocol::parse) {
+            return protocol;
+        }
+        if self.is_commandcode()
+            && self
+                .upstream_model()
+                .to_ascii_lowercase()
+                .contains("claude")
+        {
+            UpstreamProtocol::Messages
+        } else {
+            UpstreamProtocol::Chat
         }
     }
 

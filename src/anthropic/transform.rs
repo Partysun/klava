@@ -107,36 +107,48 @@ pub fn anthropic_to_openai_with_options(
     }
 
     // Convert tools. Client ("function") tools carry an `input_schema` and
-    // become OpenAI functions. Anthropic *server* tools (`web_search_20250305`,
-    // `computer_20241022`, `bash_20241022`, ...) identify themselves by `type`
-    // and carry no schema; they run only on Anthropic's own backend, which
-    // klava is not, so they are dropped rather than forwarded (an OpenAI
-    // function needs a `parameters` schema). The existing `BatchTool` filter is
-    // subsumed by the same rule.
-    let tools = req.tools.and_then(|tools| {
-        let filtered: Vec<_> = tools
-            .into_iter()
-            .filter(|t| t.tool_type.as_deref() != Some("BatchTool") && !t.input_schema.is_null())
-            .collect();
-
-        if filtered.is_empty() {
-            None
-        } else {
-            Some(
-                filtered
-                    .into_iter()
-                    .map(|t| openai::Tool {
-                        tool_type: "function".to_string(),
-                        function: openai::Function {
-                            name: t.name,
-                            description: t.description,
-                            parameters: clean_schema(t.input_schema),
-                        },
-                    })
-                    .collect(),
-            )
+    // become OpenAI functions. Anthropic *server* tools identify themselves by
+    // `type`: the native `web_search_*` tool is handled by the local search
+    // path when available (and ignored otherwise); any other server tool
+    // (computer, bash, text editor, ...) has no Chat Completions equivalent and
+    // fails explicitly instead of being silently dropped.
+    let tools = match req.tools {
+        None => None,
+        Some(tools) => {
+            let mut converted = Vec::new();
+            for t in tools {
+                match t.tool_type.as_deref() {
+                    Some("BatchTool") => {}
+                    Some(kind) if kind.starts_with("web_search") => {}
+                    Some(kind) => {
+                        return Err(Error::Transform(format!(
+                            "unsupported_feature: Anthropic server tool '{}' ({kind}) cannot be \
+                             proxied over Chat Completions; use a model entry with \
+                             protocol = \"messages\" or remove the server tool",
+                            t.name
+                        )));
+                    }
+                    None => {
+                        if !t.input_schema.is_null() {
+                            converted.push(openai::Tool {
+                                tool_type: "function".to_string(),
+                                function: openai::Function {
+                                    name: t.name,
+                                    description: t.description,
+                                    parameters: clean_schema(t.input_schema),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            if converted.is_empty() {
+                None
+            } else {
+                Some(converted)
+            }
         }
-    });
+    };
 
     // Anthropic `tool_choice` -> OpenAI `tool_choice`.
     let tool_choice = req
@@ -810,13 +822,21 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_only_server_tools_leaves_tools_unset() {
+    fn anthropic_non_web_search_server_tools_are_rejected_explicitly() {
         let req = anthropic_request_with(json!({
             "tools": [{"type": "computer_20241022", "name": "computer", "display_width_px": 1024}]
         }));
+        let err = anthropic_to_openai(req, None, None).unwrap_err().to_string();
+        assert!(err.contains("unsupported_feature"), "{err}");
+        assert!(err.contains("computer_20241022"), "{err}");
 
+        // Native web_search stays allowed (the local search path handles it;
+        // otherwise it is still ignored, matching Claude Code behaviour).
+        let req = anthropic_request_with(json!({
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}]
+        }));
         let out = anthropic_to_openai(req, None, None).unwrap();
-        assert!(out.tools.is_none(), "no client tools -> tools unset");
+        assert!(out.tools.is_none());
     }
 
     #[test]

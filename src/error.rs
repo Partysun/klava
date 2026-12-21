@@ -35,6 +35,9 @@ pub enum Error {
     #[error("invalid reasoning effort: {0}")]
     InvalidReasoningEffort(String),
 
+    #[error("invalid upstream protocol: {0}")]
+    InvalidProtocol(String),
+
     /// Provider authentication errors
     #[error("provider authentication error: {0}")]
     Provider(String),
@@ -131,6 +134,10 @@ impl IntoResponse for Error {
             Error::InvalidReasoningEffort(msg) => (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid reasoning effort: {}", msg),
+            ),
+            Error::InvalidProtocol(msg) => (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid upstream protocol: {}", msg),
             ),
             Error::Provider(msg) => (
                 StatusCode::UNAUTHORIZED,
