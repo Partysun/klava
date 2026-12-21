@@ -83,9 +83,25 @@ pub enum ContentBlock {
         content: Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<Value>,
     },
     #[serde(rename = "thinking")]
     Thinking { thinking: String },
+    /// Encrypted/redacted thinking history: safe to ignore on the Chat path.
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking {
+        #[serde(default)]
+        data: String,
+    },
+    /// Prior Anthropic server-tool history blocks (native path preserves them;
+    /// translated Chat path skips them since they cannot be replayed).
+    #[serde(rename = "server_tool_use")]
+    ServerToolUse {},
+    #[serde(rename = "web_search_tool_result")]
+    WebSearchToolResult {},
+    #[serde(rename = "search_result")]
+    SearchResult {},
     /// Anthropic document blocks (text/plain or PDF etc.).
     #[serde(rename = "document")]
     Document {

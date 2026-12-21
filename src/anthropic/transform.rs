@@ -261,7 +261,7 @@ fn convert_message_with_options(
                         tool_use_id,
                         content,
                         is_error,
-                        ..
+                        cache_control,
                     } => {
                         // Tool results become separate messages with role "tool".
                         // String content is passed through as-is; structured
@@ -278,9 +278,23 @@ fn convert_message_with_options(
                             text = format!("Error: {}", text);
                         }
 
+                        let content = if forward_cache_control
+                            && let Some(cache_control) = cache_control
+                        {
+                            openai::MessageContent::Parts(vec![openai::ContentPart::Other(
+                                json!({
+                                    "type": "text",
+                                    "text": text,
+                                    "cache_control": cache_control,
+                                }),
+                            )])
+                        } else {
+                            openai::MessageContent::Text(text)
+                        };
+
                         result.push(openai::Message {
                             role: "tool".to_string(),
-                            content: Some(openai::MessageContent::Text(text)),
+                            content: Some(content),
                             tool_calls: None,
                             tool_call_id: Some(anthropic_to_openai_id(&tool_use_id)),
                             name: None,
@@ -298,8 +312,21 @@ fn convert_message_with_options(
                     anthropic::ContentBlock::Thinking { .. } => {
                         // Skip thinking blocks in request
                     }
+                    anthropic::ContentBlock::RedactedThinking { .. }
+                    | anthropic::ContentBlock::ServerToolUse {}
+                    | anthropic::ContentBlock::WebSearchToolResult {}
+                    | anthropic::ContentBlock::SearchResult {} => {
+                        // Native-only history blocks; the native messages
+                        // protocol forwards them untouched, translated Chat
+                        // requests cannot replay them.
+                    }
                     anthropic::ContentBlock::Unknown => {
-                        // Skip unknown content block types
+                        return Err(Error::Transform(
+                            "unsupported_feature: unknown Anthropic content block type cannot be \
+                             proxied over Chat Completions; use a model entry with \
+                             protocol = \"messages\""
+                                .to_string(),
+                        ));
                     }
                 }
             }
@@ -625,6 +652,15 @@ mod tests {
         };
         assert_eq!(text, "decoded pdf-ish text");
 
+        // Unknown future block types are rejected explicitly rather than
+        // silently dropped.
+        let msg = anthropic::Message {
+            role: "user".to_string(),
+            content: anthropic::MessageContent::Blocks(vec![anthropic::ContentBlock::Unknown]),
+        };
+        let err = convert_message(msg).unwrap_err().to_string();
+        assert!(err.contains("unsupported_feature"), "{err}");
+
         // Binary PDFs / URL documents are explicit unsupported errors.
         for source in [
             anthropic::DocumentSource::Base64 {
@@ -718,6 +754,39 @@ mod tests {
             "{v}"
         );
         assert_eq!(user_part["text"], json!("hello"));
+    }
+
+    #[test]
+    fn tool_result_cache_control_is_forwarded_only_when_enabled() {
+        let req_json = json!({
+            "model": "claude-opus-5",
+            "max_tokens": 100,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "file body",
+                        "cache_control": {"type": "ephemeral"}
+                    }]
+                }
+            ]
+        });
+        let req: anthropic::AnthropicRequest = serde_json::from_value(req_json).unwrap();
+        let out = anthropic_to_openai_with_options(req, None, None, true).unwrap();
+        let v = serde_json::to_value(&out).unwrap();
+        assert_eq!(v["messages"][1]["role"], "tool");
+        assert_eq!(
+            v["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "{v}"
+        );
+        assert_eq!(v["messages"][1]["content"][0]["text"], "file body");
     }
 
     #[test]
@@ -1014,6 +1083,7 @@ mod tests {
                             tool_use_id: "toolu_abc".to_string(),
                             content: json!("ls output"),
                             is_error: Some(true),
+                            cache_control: None,
                         },
                     ]),
                 },
@@ -1057,6 +1127,7 @@ mod tests {
                         tool_use_id: "toolu_xyz".to_string(),
                         content: json!([{"type": "text", "text": "ok"}]),
                         is_error: None,
+                        cache_control: None,
                     },
                 ]),
             }],

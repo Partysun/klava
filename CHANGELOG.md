@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.1] - 2026-12-21
+
+### Fixed
+
+- **Anthropic history blocks no longer silently dropped.** Known native-only
+  blocks (`redacted_thinking`, `server_tool_use`, `web_search_tool_result`,
+  `search_result`) are recognized and skipped on the translated Chat path;
+  truly unknown content block types now return `400 unsupported_feature`.
+- **Anthropic tool-result `cache_control` hints** are forwarded as a text
+  content part when the model entry sets `supports_cache_control = true`.
+- **Flaky native-protocol tests** no longer depend on the process-wide
+  extensions directory (`Extensions::empty()` test helper); corrected the
+  `/v1/messages` protocol-mismatch error text.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
