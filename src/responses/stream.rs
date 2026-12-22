@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::models::openai::{DeltaToolCall, StreamChunk, Usage};
 use crate::stream_converter::ChatChunkConverter;
 use crate::utils::{new_openai_tool_id, openai_to_call_id};
@@ -31,6 +33,33 @@ struct ToolCallAccumulator {
     name: String,
     arguments: String,
     item_id: String,
+}
+
+fn new_item_id(prefix: &str) -> String {
+    let mut id = String::with_capacity(prefix.len() + 32);
+    id.push_str(prefix);
+    let _ = write!(id, "{}", uuid::Uuid::new_v4().as_simple());
+    id
+}
+
+/// Return the new argument suffix to append/emit, borrowing from `args` so the
+/// caller can push it into the accumulator and the event without an
+/// intermediate `String` allocation.
+///
+/// Deduplicates providers that resend cumulative/full JSON.
+fn tool_argument_delta<'a>(accumulated: &str, args: &'a str) -> Option<&'a str> {
+    if args.is_empty() {
+        return None;
+    }
+
+    // `IgnoredAny` validates JSON syntax without building a Value tree.
+    let is_complete_json = serde_json::from_str::<serde::de::IgnoredAny>(args).is_ok();
+    if is_complete_json && !accumulated.is_empty() {
+        args.strip_prefix(accumulated)
+            .filter(|missing| !missing.is_empty())
+    } else {
+        Some(args)
+    }
 }
 
 fn usage_to_json(usage: &Usage) -> Value {
@@ -134,8 +163,13 @@ impl ResponsesStreamConverter {
 
     fn create_event(&mut self, event_type: &str, data: Value) -> ResponsesStreamEvent {
         let mut data = data;
-        data["type"] = json!(event_type);
-        data["sequence_number"] = json!(self.sequence_number);
+        if let Some(map) = data.as_object_mut() {
+            map.insert("type".to_string(), Value::String(event_type.to_string()));
+            map.insert("sequence_number".to_string(), json!(self.sequence_number));
+        } else {
+            data["type"] = json!(event_type);
+            data["sequence_number"] = json!(self.sequence_number);
+        }
         self.sequence_number += 1;
 
         ResponsesStreamEvent {
@@ -145,7 +179,7 @@ impl ResponsesStreamConverter {
     }
 
     fn build_response(&self, status: &str, output: Vec<Value>, usage: Option<Value>) -> Value {
-        json!({
+        let mut data = json!({
             "id": &self.response_id,
             "object": "response",
             "created_at": chrono::Utc::now().timestamp(),
@@ -155,7 +189,7 @@ impl ResponsesStreamConverter {
             "model": &self.model,
             "previous_response_id": Value::Null,
             "instructions": Value::Null,
-            "output": output,
+            "output": null,
             "error": Value::Null,
             "tools": [],
             "tool_choice": "auto",
@@ -168,7 +202,7 @@ impl ResponsesStreamConverter {
             "top_logprobs": 0,
             "temperature": 1.0,
             "reasoning": Value::Null,
-            "usage": usage,
+            "usage": null,
             "max_output_tokens": Value::Null,
             "max_tool_calls": Value::Null,
             "store": false,
@@ -177,75 +211,84 @@ impl ResponsesStreamConverter {
             "metadata": {},
             "safety_identifier": Value::Null,
             "prompt_cache_key": Value::Null,
-        })
+        });
+        if let Some(slot) = data.get_mut("output") {
+            *slot = Value::Array(output);
+        }
+        if let Some(slot) = data.get_mut("usage") {
+            *slot = usage.unwrap_or(Value::Null);
+        }
+        data
     }
 
     // -----------------------------------------------------------------------
     // Phase: Reasoning
     // -----------------------------------------------------------------------
 
-    fn process_reasoning_delta(&mut self, content: &str) -> Vec<ResponsesStreamEvent> {
-        let mut events = Vec::new();
-
+    fn process_reasoning_delta(
+        &mut self,
+        content: &str,
+        events: &mut Vec<ResponsesStreamEvent>,
+    ) {
         // Transition into reasoning state if not already there
         if !matches!(self.state, ConverterState::Reasoning { .. }) {
-            let item_id = format!("rs_{}", uuid::Uuid::new_v4().as_simple());
-            self.state = ConverterState::Reasoning {
-                item_id: item_id.clone(),
-            };
+            let item_id = new_item_id("rs_");
+            self.state = ConverterState::Reasoning { item_id };
             // Each reasoning phase is its own output item.
             self.reasoning_acc.clear();
 
-            events.push(self.create_event(
-                "response.output_item.added",
-                json!({
-                    "output_index": self.output_idx,
-                    "item": {
-                        "id": &item_id,
-                        "type": "reasoning",
-                        "status": "in_progress",
-                        "summary": []
-                    }
-                }),
-            ));
+            let (item_added, part_added) = {
+                let ConverterState::Reasoning { item_id } = &self.state else {
+                    unreachable!()
+                };
+                (
+                    json!({
+                        "output_index": self.output_idx,
+                        "item": {
+                            "id": item_id,
+                            "type": "reasoning",
+                            "status": "in_progress",
+                            "summary": []
+                        }
+                    }),
+                    json!({
+                        "item_id": item_id,
+                        "output_index": self.output_idx,
+                        "summary_index": 0,
+                        "part": { "type": "summary_text", "text": "" }
+                    }),
+                )
+            };
+            events.push(self.create_event("response.output_item.added", item_added));
 
             // A reasoning item's summary is a list of parts; open the first one
             // before any summary text deltas, as the real API does.
             events.push(self.create_event(
                 "response.reasoning_summary_part.added",
-                json!({
-                    "item_id": &item_id,
-                    "output_index": self.output_idx,
-                    "summary_index": 0,
-                    "part": { "type": "summary_text", "text": "" }
-                }),
+                part_added,
             ));
         }
 
-        let item_id = match &self.state {
-            ConverterState::Reasoning { item_id } => item_id.clone(),
-            _ => unreachable!(),
-        };
-
         self.reasoning_acc.push_str(content);
 
-        events.push(self.create_event(
-            "response.reasoning_summary_text.delta",
+        let data = {
+            let ConverterState::Reasoning { item_id } = &self.state else {
+                unreachable!()
+            };
             json!({
                 "item_id": item_id,
                 "output_index": self.output_idx,
                 "summary_index": 0,
                 "delta": content
-            }),
-        ));
-
-        events
+            })
+        };
+        events.push(self.create_event("response.reasoning_summary_text.delta", data));
     }
 
     /// Close the reasoning phase and return all closing events.
-    fn finish_reasoning(&mut self) -> Vec<ResponsesStreamEvent> {
+    fn finish_reasoning(&mut self, events: &mut Vec<ResponsesStreamEvent>) {
         if !matches!(self.state, ConverterState::Reasoning { .. }) {
-            return Vec::new();
+            return;
         }
 
         let ConverterState::Reasoning { item_id } =
@@ -253,8 +296,6 @@ impl ResponsesStreamConverter {
         else {
             unreachable!()
         };
-
-        let mut events = Vec::new();
 
         events.push(self.create_event(
             "response.reasoning_summary_text.done",
@@ -283,26 +324,24 @@ impl ResponsesStreamConverter {
             "summary": [{ "type": "summary_text", "text": &self.reasoning_acc }],
             "encrypted_content": &self.reasoning_acc
         });
-        events.push(self.create_event(
-            "response.output_item.done",
-            json!({
-                "output_index": self.output_idx,
-                "item": item.clone()
-            }),
-        ));
+        let mut done_data = json!({
+            "output_index": self.output_idx,
+            "item": null
+        });
+        if let Some(slot) = done_data.get_mut("item") {
+            *slot = item.clone();
+        }
+        events.push(self.create_event("response.output_item.done", done_data));
         self.done_items.push(item);
 
         self.output_idx += 1;
-        events
     }
 
     // -----------------------------------------------------------------------
     // Phase: Content (text)
     // -----------------------------------------------------------------------
 
-    fn process_content_delta(&mut self, content: &str) -> Vec<ResponsesStreamEvent> {
-        let mut events = Vec::new();
-
+    fn process_content_delta(&mut self, content: &str, events: &mut Vec<ResponsesStreamEvent>) {
         if !self.content_started {
             self.content_started = true;
             self.state = ConverterState::Content;
@@ -349,16 +388,12 @@ impl ResponsesStreamConverter {
                 "logprobs": []
             }),
         ));
-
-        events
     }
 
-    fn finish_content(&mut self) -> Vec<ResponsesStreamEvent> {
+    fn finish_content(&mut self, events: &mut Vec<ResponsesStreamEvent>) {
         if !self.content_started {
-            return Vec::new();
+            return;
         }
-
-        let mut events = Vec::new();
 
         events.push(self.create_event(
             "response.output_text.done",
@@ -398,29 +433,31 @@ impl ResponsesStreamConverter {
                 "logprobs": []
             }]
         });
-        events.push(self.create_event(
-            "response.output_item.done",
-            json!({
-                "output_index": self.output_idx,
-                "item": item.clone()
-            }),
-        ));
+        let mut done_data = json!({
+            "output_index": self.output_idx,
+            "item": null
+        });
+        if let Some(slot) = done_data.get_mut("item") {
+            *slot = item.clone();
+        }
+        events.push(self.create_event("response.output_item.done", done_data));
         self.done_items.push(item);
 
         self.output_idx += 1;
         // Reset so subsequent finish_content() calls (from tool call chunks,
         // process_completion, or finalize) don't re-emit done events.
         self.content_started = false;
-        events
     }
 
     // -----------------------------------------------------------------------
     // Phase: Tool calls
     // -----------------------------------------------------------------------
 
-    fn process_tool_call_delta(&mut self, tc: &DeltaToolCall) -> Vec<ResponsesStreamEvent> {
-        let mut events = Vec::new();
-
+    fn process_tool_call_delta(
+        &mut self,
+        tc: &DeltaToolCall,
+        events: &mut Vec<ResponsesStreamEvent>,
+    ) {
         let incoming_id = tc
             .id
             .as_deref()
@@ -430,14 +467,12 @@ impl ResponsesStreamConverter {
             .function
             .as_ref()
             .and_then(|f| f.name.as_deref())
-            .filter(|name| !name.is_empty())
-            .map(str::to_string);
+            .filter(|name| !name.is_empty());
         let incoming_args = tc
             .function
             .as_ref()
             .and_then(|f| f.arguments.as_deref())
-            .filter(|args| !args.is_empty())
-            .map(str::to_string);
+            .filter(|args| !args.is_empty());
 
         // Track by the upstream `index`: parallel tool calls keep distinct
         // indexes and their deltas can arrive interleaved in any order.
@@ -446,111 +481,85 @@ impl ResponsesStreamConverter {
             .iter()
             .position(|call| call.upstream_index == tc.index)
         {
+            // Some providers split a call's header across chunks: fill in a late
+            // name/id without opening a second block.
+            if let Some(id) = incoming_id {
+                self.tool_calls[pos].id = id;
+            }
+            if self.tool_calls[pos].name.is_empty()
+                && let Some(name) = incoming_name
+            {
+                self.tool_calls[pos].name.clear();
+                self.tool_calls[pos].name.push_str(name);
+            }
             pos
         } else {
             if incoming_id.is_none() && incoming_name.is_none() && incoming_args.is_none() {
-                return events;
+                return;
             }
             // Upstream vLLM/CloudRu/Qwen emit `chatcmpl-tool-…` ids; the
             // Responses API expects `call_…`, so normalize here. Codex and
             // FreeHand echo this id back as function_call_output.call_id and
             // upstream providers accept any opaque string.
-            let call_id = incoming_id.clone().unwrap_or_else(new_openai_tool_id);
-            let name = incoming_name.clone().unwrap_or_default();
-            let item_id = format!("fc_{}", uuid::Uuid::new_v4().as_simple());
+            let call_id = incoming_id.unwrap_or_else(new_openai_tool_id);
+            let name = incoming_name.unwrap_or_default().to_string();
+            let item_id = new_item_id("fc_");
             let output_index = self.output_idx + self.tool_calls.len();
+            let item_data = json!({
+                "id": &item_id,
+                "type": "function_call",
+                "status": "in_progress",
+                "call_id": &call_id,
+                "name": &name,
+                "arguments": ""
+            });
 
             self.tool_calls.push(ToolCallAccumulator {
                 upstream_index: tc.index,
                 output_index,
-                id: call_id.clone(),
-                name: name.clone(),
+                id: call_id,
+                name,
                 arguments: String::new(),
-                item_id: item_id.clone(),
+                item_id,
             });
 
-            events.push(self.create_event(
-                "response.output_item.added",
-                json!({
-                    "output_index": output_index,
-                    "item": {
-                        "id": item_id,
-                        "type": "function_call",
-                        "status": "in_progress",
-                        "call_id": call_id,
-                        "name": name,
-                        "arguments": ""
-                    }
-                }),
-            ));
+            let mut data = json!({
+                "output_index": output_index,
+                "item": null
+            });
+            if let Some(slot) = data.get_mut("item") {
+                *slot = item_data;
+            }
+            events.push(self.create_event("response.output_item.added", data));
             self.tool_calls.len() - 1
         };
 
-        // Some providers split a call's header across chunks: fill in a late
-        // name/id without opening a second block.
-        {
-            let call = &mut self.tool_calls[pos];
-            if call.name.is_empty()
-                && let Some(name) = incoming_name
-            {
-                call.name = name;
-            }
-            if let Some(id) = incoming_id {
-                call.id = id;
-            }
-        }
-
         if let Some(args) = incoming_args {
             // Determine what delta to emit (duplicate detection for vLLM/CloudRu).
-            let delta_to_emit: Option<String> = {
+            let delta = {
                 let call = &self.tool_calls[pos];
-                let is_complete_json = serde_json::from_str::<serde_json::Value>(&args).is_ok();
-
-                if is_complete_json {
-                    if call.arguments.is_empty() {
-                        // Case A: Nothing buffered yet — accept full object as first chunk
-                        Some(args.clone())
-                    } else if args.starts_with(&call.arguments) {
-                        // Case B: Continuation/completion — emit only the missing suffix
-                        let missing = &args[call.arguments.len()..];
-                        if missing.is_empty() {
-                            None // True duplicate, skip
-                        } else {
-                            Some(missing.to_string())
-                        }
-                    } else {
-                        // Duplicate with different formatting — ignore
-                        None
-                    }
-                } else {
-                    // Fragment (not a full object) — always accept
-                    Some(args)
-                }
+                tool_argument_delta(&call.arguments, args)
             };
 
-            if let Some(delta) = delta_to_emit {
-                let (item_id, output_index) = {
+            if let Some(delta) = delta {
+                let data = {
                     let call = &mut self.tool_calls[pos];
-                    call.arguments.push_str(&delta);
-                    (call.item_id.clone(), call.output_index)
+                    call.arguments.push_str(delta);
+                    json!({
+                        "item_id": &call.item_id,
+                        "output_index": call.output_index,
+                        "delta": delta
+                    })
                 };
-
                 events.push(self.create_event(
                     "response.function_call_arguments.delta",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "delta": delta
-                    }),
+                    data,
                 ));
             }
         }
-
-        events
     }
 
-    fn finish_tool_calls(&mut self) -> Vec<ResponsesStreamEvent> {
-        let mut events = Vec::new();
+    fn finish_tool_calls(&mut self, events: &mut Vec<ResponsesStreamEvent>) {
         let calls = std::mem::take(&mut self.tool_calls);
         let count = calls.len();
 
@@ -558,10 +567,13 @@ impl ResponsesStreamConverter {
             // Repair incomplete JSON arguments (vLLM/CloudRu sometimes sends
             // tool call args without a closing brace).
             if !call.arguments.is_empty()
-                && serde_json::from_str::<serde_json::Value>(&call.arguments).is_err()
+                && serde_json::from_str::<serde::de::IgnoredAny>(&call.arguments).is_err()
             {
-                let potential_fix = format!("{} }}", call.arguments.trim_end());
-                if serde_json::from_str::<serde_json::Value>(&potential_fix).is_ok() {
+                let trimmed = call.arguments.trim_end();
+                let mut potential_fix = String::with_capacity(trimmed.len() + 2);
+                potential_fix.push_str(trimmed);
+                potential_fix.push_str(" }");
+                if serde_json::from_str::<serde::de::IgnoredAny>(&potential_fix).is_ok() {
                     call.arguments.push('}');
                     events.push(self.create_event(
                         "response.function_call_arguments.delta",
@@ -591,50 +603,55 @@ impl ResponsesStreamConverter {
                 "name": &call.name,
                 "arguments": &call.arguments
             });
-            events.push(self.create_event(
-                "response.output_item.done",
-                json!({
-                    "output_index": call.output_index,
-                    "item": item.clone()
-                }),
-            ));
+            let mut done_data = json!({
+                "output_index": call.output_index,
+                "item": null
+            });
+            if let Some(slot) = done_data.get_mut("item") {
+                *slot = item.clone();
+            }
+            events.push(self.create_event("response.output_item.done", done_data));
             self.done_items.push(item);
         }
 
         self.output_idx += count;
-        events
     }
 
     // -----------------------------------------------------------------------
     // Completion
     // -----------------------------------------------------------------------
 
-    fn completion_event(&mut self, usage: Option<Usage>) -> ResponsesStreamEvent {
-        let usage = usage.as_ref().map(usage_to_json);
+    fn completion_event(&mut self, usage: Option<Value>) -> ResponsesStreamEvent {
         // The completed response lists exactly the items already sent through
         // `response.output_item.done` (same ids, order and repaired arguments).
-        let mut response = self.build_response("completed", self.done_items.clone(), usage);
-        response["completed_at"] = json!(chrono::Utc::now().timestamp());
-        self.create_event("response.completed", json!({ "response": response }))
+        // The converter is done after this event, so move the items instead of
+        // deep-cloning the full accumulated output.
+        let output = std::mem::take(&mut self.done_items);
+        let mut response = self.build_response("completed", output, usage);
+        if let Some(slot) = response.get_mut("completed_at") {
+            *slot = json!(chrono::Utc::now().timestamp());
+        }
+        let mut data = json!({ "response": null });
+        if let Some(slot) = data.get_mut("response") {
+            *slot = response;
+        }
+        self.create_event("response.completed", data)
     }
 
-    fn process_completion(&mut self, chunk: &StreamChunk) -> Vec<ResponsesStreamEvent> {
+    fn process_completion(&mut self, events: &mut Vec<ResponsesStreamEvent>) {
         if self.completed {
-            return Vec::new();
+            return;
         }
         self.completed = true;
 
-        let mut events = Vec::new();
-
         // Close any open phase
-        events.extend(self.finish_reasoning());
-        events.extend(self.finish_content());
-        events.extend(self.finish_tool_calls());
+        self.finish_reasoning(events);
+        self.finish_content(events);
+        self.finish_tool_calls(events);
 
-        let usage = chunk.usage.clone().or_else(|| self.last_usage.clone());
+        // `process` already saved this chunk's usage into `last_usage`.
+        let usage = self.last_usage.as_ref().map(usage_to_json);
         events.push(self.completion_event(usage));
-
-        events
     }
 }
 
@@ -659,52 +676,60 @@ impl ChatChunkConverter for ResponsesStreamConverter {
             return Vec::new();
         }
 
-        let mut events = Vec::new();
+        let mut events = Vec::with_capacity(8);
 
         // Initialize on first chunk
         if matches!(self.state, ConverterState::Initial) {
             self.state = ConverterState::InProgress;
-            let resp = self.build_response("in_progress", vec![], None);
-            events.push(self.create_event("response.created", json!({ "response": resp.clone() })));
-            events.push(self.create_event("response.in_progress", json!({ "response": resp })));
+            let resp = self.build_response("in_progress", Vec::new(), None);
+            let mut created_data = json!({ "response": null });
+            if let Some(slot) = created_data.get_mut("response") {
+                *slot = resp.clone();
+            }
+            events.push(self.create_event("response.created", created_data));
+            let mut in_progress_data = json!({ "response": null });
+            if let Some(slot) = in_progress_data.get_mut("response") {
+                *slot = resp;
+            }
+            events.push(self.create_event("response.in_progress", in_progress_data));
         }
 
         for choice in &chunk.choices {
             let delta = &choice.delta;
 
             // 1. Reasoning (must complete before other content)
-            if let Some(ref reasoning) = delta.reasoning
+            if let Some(reasoning) = &delta.reasoning
                 && !reasoning.is_empty()
             {
-                events.extend(self.process_reasoning_delta(reasoning));
+                self.process_reasoning_delta(reasoning, &mut events);
             }
 
             // 2. Content text
-            if let Some(ref content) = delta.content
+            if let Some(content) = &delta.content
                 && !content.is_empty()
             {
                 // Finish reasoning first
-                events.extend(self.finish_reasoning());
+                self.finish_reasoning(&mut events);
 
-                events.extend(self.process_content_delta(content));
+                self.process_content_delta(content, &mut events);
             }
 
             // 3. Tool calls
-            if let Some(ref tool_calls) = delta.tool_calls {
+            if let Some(tool_calls) = &delta.tool_calls {
                 if !tool_calls.is_empty() {
                     // Finish reasoning/content first (only once)
-                    events.extend(self.finish_reasoning());
-                    events.extend(self.finish_content());
+                    self.finish_reasoning(&mut events);
+                    self.finish_content(&mut events);
                 }
                 for tc in tool_calls {
-                    events.extend(self.process_tool_call_delta(tc));
+                    self.process_tool_call_delta(tc, &mut events);
                 }
                 self.tool_calls_sent = true;
             }
 
             // 4. Finish
             if choice.finish_reason.is_some() {
-                events.extend(self.process_completion(chunk));
+                self.process_completion(&mut events);
                 break;
             }
         }
@@ -713,8 +738,16 @@ impl ChatChunkConverter for ResponsesStreamConverter {
     }
 
     fn serialize(&self, event: &ResponsesStreamEvent) -> Vec<u8> {
-        let json_str = serde_json::to_string(&event.data).unwrap_or_default();
-        format!("event: {}\ndata: {}\n\n", event.event, json_str).into_bytes()
+        let mut out = Vec::with_capacity(event.event.len() + 16);
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(event.event.as_bytes());
+        out.extend_from_slice(b"\ndata: ");
+        let json_start = out.len();
+        if serde_json::to_writer(&mut out, &event.data).is_err() {
+            out.truncate(json_start);
+        }
+        out.extend_from_slice(b"\n\n");
+        out
     }
 
     fn finalize(&mut self) -> Vec<ResponsesStreamEvent> {
@@ -723,17 +756,18 @@ impl ChatChunkConverter for ResponsesStreamConverter {
         }
         self.completed = true;
 
-        let mut events = Vec::new();
+        let mut events = Vec::with_capacity(4);
 
         // Safety net: close any open phases
-        events.extend(self.finish_reasoning());
-        events.extend(self.finish_content());
-        events.extend(self.finish_tool_calls());
+        self.finish_reasoning(&mut events);
+        self.finish_content(&mut events);
+        self.finish_tool_calls(&mut events);
 
         // Some OpenAI-compatible upstreams end the SSE stream without a
         // finish_reason chunk. FreeHand requires response.completed and raises
         // StreamInterrupted otherwise, so synthesize the completion here.
-        events.push(self.completion_event(self.last_usage.clone()));
+        let usage = self.last_usage.as_ref().map(usage_to_json);
+        events.push(self.completion_event(usage));
 
         events
     }
@@ -767,6 +801,41 @@ mod tests {
             }],
             usage,
         }
+    }
+
+    fn tool_delta_chunk(
+        index: usize,
+        id: Option<&str>,
+        name: Option<&str>,
+        arguments: Option<&str>,
+    ) -> StreamChunk {
+        make_chunk(
+            "c",
+            Delta {
+                role: None,
+                content: None,
+                reasoning: None,
+                tool_calls: Some(vec![DeltaToolCall {
+                    index,
+                    id: id.map(str::to_string),
+                    call_type: id.map(|_| "function".to_string()),
+                    function: Some(DeltaFunctionCall {
+                        name: name.map(str::to_string),
+                        arguments: arguments.map(str::to_string),
+                    }),
+                }]),
+            },
+            None,
+            None,
+        )
+    }
+
+    fn argument_pieces(events: &[ResponsesStreamEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter(|event| event.event == "response.function_call_arguments.delta")
+            .map(|event| event.data["delta"].as_str().unwrap().to_string())
+            .collect()
     }
 
     /// Helper: Load SSE chunks from JSONL fixture file
@@ -1722,5 +1791,230 @@ mod tests {
             .collect();
         assert!(!text.contains("[DONE]"), "got: {text}");
         assert!(text.contains("response.completed"), "got: {text}");
+    }
+
+    #[test]
+    fn test_tool_call_header_split_and_arguments_flow() {
+        let mut conv = ResponsesStreamConverter::new("resp_test", "msg_test", "gpt-4");
+
+        // Header split: id normalizes to `call_…`, name arrives on a later chunk.
+        let first = conv.process(&tool_delta_chunk(
+            0,
+            Some("chatcmpl-tool-abc"),
+            None,
+            None,
+        ));
+        assert_eq!(first.len(), 3); // created, in_progress, output_item.added
+        let added = first
+            .iter()
+            .find(|e| e.event == "response.output_item.added")
+            .expect("output_item.added");
+        assert_eq!(added.data["item"]["type"], json!("function_call"));
+        assert_eq!(added.data["item"]["call_id"], json!("call_abc"));
+        assert_eq!(added.data["item"]["name"], json!(""));
+        let item_id = added.data["item"]["id"].as_str().unwrap().to_string();
+
+        // Name arrives without arguments: header is filled, no event is emitted.
+        let second = conv.process(&tool_delta_chunk(0, None, Some("bash"), None));
+        assert!(second.is_empty());
+
+        let third = conv.process(&tool_delta_chunk(
+            0,
+            None,
+            None,
+            Some(r#"{"command":"ls"}"#),
+        ));
+        assert_eq!(argument_pieces(&third), vec![r#"{"command":"ls"}"#]);
+        assert_eq!(third[0].data["item_id"], json!(item_id));
+        assert_eq!(third[0].data["output_index"], json!(0));
+
+        let done = conv.process(&make_chunk(
+            "c",
+            Delta::default(),
+            Some("tool_calls".to_string()),
+            None,
+        ));
+        assert_eq!(done.len(), 3);
+        assert_eq!(done[0].event, "response.function_call_arguments.done");
+        assert_eq!(done[0].data["arguments"], json!(r#"{"command":"ls"}"#));
+        assert_eq!(done[1].event, "response.output_item.done");
+        assert_eq!(done[1].data["item"]["id"], json!(item_id));
+        assert_eq!(done[1].data["item"]["call_id"], json!("call_abc"));
+        assert_eq!(done[1].data["item"]["name"], json!("bash"));
+        assert_eq!(done[1].data["item"]["arguments"], json!(r#"{"command":"ls"}"#));
+
+        let completed = done
+            .iter()
+            .find(|e| e.event == "response.completed")
+            .expect("response.completed");
+        let output = completed.data["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0], done[1].data["item"]);
+    }
+
+    #[test]
+    fn test_tool_arguments_dedup_and_cumulative_prefix() {
+        let mut conv = ResponsesStreamConverter::new("resp_test", "msg_test", "gpt-4");
+
+        // Fragment accepted as-is.
+        let first = conv.process(&tool_delta_chunk(
+            0,
+            Some("call_abc"),
+            Some("get_weather"),
+            Some("{\"city\":\"Paris\""),
+        ));
+        assert_eq!(argument_pieces(&first), vec!["{\"city\":\"Paris\""]);
+
+        // Complete cumulative JSON: only the missing suffix is emitted.
+        let cumulative = conv.process(&tool_delta_chunk(
+            0,
+            None,
+            None,
+            Some(r#"{"city":"Paris","unit":"c"}"#),
+        ));
+        assert_eq!(
+            argument_pieces(&cumulative),
+            vec![r#","unit":"c"}"#]
+        );
+
+        // Exact duplicate full JSON is skipped.
+        let duplicate = conv.process(&tool_delta_chunk(
+            0,
+            Some("call_abc"),
+            Some("get_weather"),
+            Some(r#"{"city":"Paris","unit":"c"}"#),
+        ));
+        assert!(argument_pieces(&duplicate).is_empty());
+
+        // Complete JSON with different formatting is skipped as well.
+        let reformatted = conv.process(&tool_delta_chunk(
+            0,
+            None,
+            None,
+            Some(r#"{ "city": "Paris", "unit": "c" }"#),
+        ));
+        assert!(argument_pieces(&reformatted).is_empty());
+
+        let mut assembled = String::new();
+        for event in first.iter().chain(cumulative.iter()) {
+            for piece in argument_pieces(std::slice::from_ref(event)) {
+                assembled.push_str(&piece);
+            }
+        }
+        assert_eq!(assembled, r#"{"city":"Paris","unit":"c"}"#);
+        assert_eq!(
+            serde_json::from_str::<Value>(&assembled).unwrap(),
+            json!({"city": "Paris", "unit": "c"})
+        );
+
+        let done = conv.process(&make_chunk(
+            "c",
+            Delta::default(),
+            Some("tool_calls".to_string()),
+            None,
+        ));
+        assert!(
+            !argument_pieces(&done).iter().any(|piece| piece == "}"),
+            "complete arguments must not trigger a repair delta"
+        );
+        let completed = done
+            .iter()
+            .find(|e| e.event == "response.completed")
+            .expect("response.completed");
+        let output = completed.data["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["arguments"], json!(r#"{"city":"Paris","unit":"c"}"#));
+    }
+
+    #[test]
+    fn test_incomplete_tool_arguments_are_repaired_in_done_and_completed() {
+        let mut conv = ResponsesStreamConverter::new("resp_test", "msg_test", "gpt-4");
+
+        let first = conv.process(&tool_delta_chunk(
+            0,
+            Some("call_1"),
+            Some("bash"),
+            Some("{\"command\":\"ls\""),
+        ));
+        assert_eq!(argument_pieces(&first), vec!["{\"command\":\"ls\""]);
+
+        let done = conv.process(&make_chunk(
+            "c",
+            Delta::default(),
+            Some("tool_calls".to_string()),
+            None,
+        ));
+        assert_eq!(done.len(), 4);
+        assert_eq!(done[0].event, "response.function_call_arguments.delta");
+        assert_eq!(done[0].data["delta"], json!("}"));
+        assert_eq!(done[1].event, "response.function_call_arguments.done");
+        assert_eq!(
+            done[1].data["arguments"],
+            json!(r#"{"command":"ls"}"#)
+        );
+        assert_eq!(done[2].event, "response.output_item.done");
+        assert_eq!(
+            done[2].data["item"]["arguments"],
+            json!(r#"{"command":"ls"}"#)
+        );
+        let completed = done
+            .iter()
+            .find(|e| e.event == "response.completed")
+            .expect("response.completed");
+        let output = completed.data["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["arguments"], json!(r#"{"command":"ls"}"#));
+        assert_eq!(output[0], done[2].data["item"]);
+    }
+
+    #[test]
+    fn test_serialize_matches_expected_bytes() {
+        let conv = ResponsesStreamConverter::new("resp_test", "msg_test", "gpt-4");
+        let event = ResponsesStreamEvent {
+            event: "response.output_text.delta".to_string(),
+            data: json!({
+                "type": "response.output_text.delta",
+                "sequence_number": 4,
+                "delta": "héllo\n世界\"quote"
+            }),
+        };
+        let expected = format!(
+            "event: {}\ndata: {}\n\n",
+            event.event,
+            serde_json::to_string(&event.data).unwrap()
+        )
+        .into_bytes();
+        assert_eq!(conv.serialize(&event), expected);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_responses_stream_converter() {
+        const N: usize = 10_000;
+        let mut conv = ResponsesStreamConverter::new("resp_bench", "msg_bench", "gpt-4");
+        let chunk = make_chunk(
+            "c",
+            Delta {
+                role: None,
+                content: Some("token ".to_string()),
+                tool_calls: None,
+                reasoning: None,
+            },
+            None,
+            None,
+        );
+        let started = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for _ in 0..N {
+            for event in conv.process(&chunk) {
+                bytes += conv.serialize(&event).len();
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(bytes > 0);
+        println!(
+            "ResponsesStreamConverter processed {N} chunks in {elapsed:?} ({:.0} chunks/s)",
+            N as f64 / elapsed.as_secs_f64()
+        );
     }
 }

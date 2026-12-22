@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::error::Error;
@@ -36,12 +37,65 @@ impl<C: ChatChunkConverter> UniversalConverter<C> {
                     Err(e) => { yield Err(e); break; }
                 };
 
-                this.buffer.extend_from_slice(&chunk);
+                if this.buffer.is_empty() {
+                    // Fast path: process complete events directly from the
+                    // incoming chunk. When the buffer is empty (the common
+                    // case for chunks aligned to SSE event boundaries), copying
+                    // the whole chunk into the buffer only to drain it again is
+                    // wasted work. Only the unconsumed tail is retained.
+                    let mut start = 0usize;
+                    while let Some(rel) = chunk[start..].windows(2).position(|w| w == b"\n\n") {
+                        let end = start + rel + 2;
+                        let converted =
+                            Self::convert_event(&mut this.converter, &chunk[start..end]);
+                        start = end;
+                        match converted {
+                            Some(event) => {
+                                if !event.is_empty() {
+                                    yield Ok(Bytes::from(event));
+                                }
+                            }
+                            // Preserve early-return behavior on unparseable /
+                            // data-less events: the event is consumed but the
+                            // rest waits for the next chunk.
+                            None => break,
+                        }
+                    }
+                    if start < chunk.len() {
+                        this.buffer.extend_from_slice(&chunk[start..]);
+                    }
+                } else {
+                    this.buffer.extend_from_slice(&chunk);
 
-                // Process all complete SSE events
-                while let Some(event) = this.extract_and_convert() {
-                    if !event.is_empty() {
-                        yield Ok(Bytes::from(event));
+                    // Process all complete SSE events with a cursor and compact
+                    // the buffer once at the end of the chunk. Draining per
+                    // event made chunks carrying many small events O(n^2)
+                    // because every drain shifted the remaining bytes.
+                    let mut start = 0usize;
+                    while let Some(rel) = this.buffer[start..]
+                        .windows(2)
+                        .position(|w| w == b"\n\n")
+                    {
+                        let end = start + rel + 2;
+                        let converted =
+                            Self::convert_event(&mut this.converter, &this.buffer[start..end]);
+                        start = end;
+                        match converted {
+                            Some(event) => {
+                                if !event.is_empty() {
+                                    yield Ok(Bytes::from(event));
+                                }
+                            }
+                            // Preserve the original early-return behavior of
+                            // `extract_and_convert` (`?`) on unparseable /
+                            // data-less events: the event is consumed but
+                            // processing of the rest of this buffer waits for
+                            // the next chunk.
+                            None => break,
+                        }
+                    }
+                    if start > 0 {
+                        this.buffer.drain(..start);
                     }
                 }
             }
@@ -67,15 +121,13 @@ impl<C: ChatChunkConverter> UniversalConverter<C> {
         }
     }
 
-    fn extract_and_convert(&mut self) -> Option<Vec<u8>> {
-        let pos = self.buffer.windows(2).position(|w| w == b"\n\n")?;
-        let raw_event = self.buffer.drain(..pos + 2).collect::<Vec<u8>>();
+    fn convert_event(converter: &mut C, raw_event: &[u8]) -> Option<Vec<u8>> {
+        let data_payload = Self::extract_data_payload(raw_event)?;
+        let data_payload = data_payload.as_ref();
 
-        let data_payload = Self::extract_data_payload(&raw_event)?;
-
-        if trim_ascii(&data_payload) == b"[DONE]" {
-            if self.converter.forwards_done_marker() {
-                return Some(raw_event);
+        if trim_ascii(data_payload) == b"[DONE]" {
+            if converter.forwards_done_marker() {
+                return Some(raw_event.to_vec());
             }
             return Some(Vec::new());
         }
@@ -84,25 +136,21 @@ impl<C: ChatChunkConverter> UniversalConverter<C> {
         // client sees the real error (e.g. OpenRouter's `data: {"error":...}`
         // on upstream provider failure) instead of a truncated stream that the
         // AI SDK misreports as "OpenAI Chat stream ended without finish_reason".
-        if Self::is_upstream_error(&data_payload) {
-            return Some(raw_event);
+        if Self::is_upstream_error(data_payload) {
+            return Some(raw_event.to_vec());
         }
 
-        let chat_chunk: StreamChunk = serde_json::from_slice(&data_payload).ok()?;
-        let output_events = self.converter.process(&chat_chunk);
-
-        let mut result = Vec::new();
-        for event in output_events {
-            result.extend_from_slice(&self.converter.serialize(&event));
-        }
-
-        Some(result)
+        let chat_chunk: StreamChunk = serde_json::from_slice(data_payload).ok()?;
+        let output_events = converter.process(&chat_chunk);
+        Some(Self::serialize_events(converter, output_events))
     }
 
     fn parse_partial(&mut self) -> Option<Vec<u8>> {
-        let data = Self::extract_data_payload(&self.buffer)?;
+        let data_payload = Self::extract_data_payload(&self.buffer)?;
+        let data = data_payload.as_ref();
 
-        if trim_ascii(&data) == b"[DONE]" {
+        let is_done = trim_ascii(data) == b"[DONE]";
+        if is_done {
             self.buffer.clear();
             if self.converter.forwards_done_marker() {
                 return Some(b"data: [DONE]\n\n".to_vec());
@@ -112,51 +160,109 @@ impl<C: ChatChunkConverter> UniversalConverter<C> {
 
         // Forward an upstream error event that arrived without a trailing
         // blank line / at stream end (see extract_and_convert).
-        if Self::is_upstream_error(&data) {
+        let is_error = Self::is_upstream_error(data);
+        if is_error {
             let raw = std::mem::take(&mut self.buffer);
             return Some(raw);
         }
 
-        let chat_chunk: StreamChunk = serde_json::from_slice(&data).ok()?;
+        let chat_chunk: StreamChunk = serde_json::from_slice(data).ok()?;
         self.buffer.clear();
 
         let output_events = self.converter.process(&chat_chunk);
-
-        let mut result = Vec::new();
-        for event in output_events {
-            result.extend_from_slice(&self.converter.serialize(&event));
-        }
-
-        Some(result)
+        Some(Self::serialize_events(&self.converter, output_events))
     }
 
-    fn extract_data_payload(event: &[u8]) -> Option<Vec<u8>> {
-        let mut data_parts = Vec::new();
+    /// Serialize converted events, reusing the first event buffer instead of
+    /// allocating a fresh result and copying every event into it.
+    fn serialize_events(converter: &C, events: Vec<C::OutputEvent>) -> Vec<u8> {
+        let mut events = events.into_iter();
+        let Some(first) = events.next() else {
+            return Vec::new();
+        };
+        let mut result = converter.serialize(&first);
+        for event in events {
+            result.extend_from_slice(&converter.serialize(&event));
+        }
+        result
+    }
+
+    fn extract_data_payload(event: &[u8]) -> Option<Cow<'_, [u8]>> {
+        let mut single: Option<&[u8]> = None;
+        let mut parts: Option<Vec<&[u8]>> = None;
 
         for line in event.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if let Some(payload) = line.strip_prefix(b"data:") {
                 let trimmed = trim_ascii(payload);
                 if !trimmed.is_empty() {
-                    data_parts.push(trimmed);
+                    if let Some(list) = parts.as_mut() {
+                        list.push(trimmed);
+                    } else if let Some(first) = single {
+                        parts = Some(vec![first, trimmed]);
+                    } else {
+                        single = Some(trimmed);
+                    }
                 }
             }
         }
 
-        if data_parts.is_empty() {
-            return None;
+        if let Some(list) = parts {
+            Some(Cow::Owned(list.join(&b'\n')))
+        } else {
+            single.map(Cow::Borrowed)
         }
-
-        Some(data_parts.join(&b'\n'))
     }
 
     /// Whether an SSE `data:` payload is an upstream error event
     /// (`{"error": {...}}`), as emitted by OpenAI-compatible providers such as
     /// OpenRouter when the upstream model provider fails mid-stream.
+    ///
+    /// Uses a streaming probe that ignores every value outside a top-level
+    /// `"error"` key, avoiding building a full `Value` tree for every chunk.
     fn is_upstream_error(payload: &[u8]) -> bool {
-        serde_json::from_slice::<serde_json::Value>(payload)
+        struct ErrorProbe {
+            has_error: bool,
+        }
+
+        impl<'de> serde::Deserialize<'de> for ErrorProbe {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct ProbeVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+                    type Value = bool;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a JSON object")
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> Result<bool, A::Error>
+                    where
+                        A: serde::de::MapAccess<'de>,
+                    {
+                        let mut has_error = false;
+                        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                            if key == "error" {
+                                has_error = true;
+                            }
+                        }
+                        Ok(has_error)
+                    }
+                }
+
+                deserializer
+                    .deserialize_map(ProbeVisitor)
+                    .map(|has_error| ErrorProbe { has_error })
+            }
+        }
+
+        serde_json::from_slice::<ErrorProbe>(payload)
             .ok()
-            .is_some_and(|v| v.get("error").is_some())
+            .is_some_and(|probe| probe.has_error)
     }
 }
 
@@ -217,7 +323,6 @@ pub struct OpenaiConverter {
     last_id: String,
     last_content: String,
     last_reasoning: String,
-    last_tool_calls: Option<Vec<DeltaToolCall>>,
     /// Maps tool_call index -> id string. Providers send id only on the first chunk
     /// for a tool call; continuation chunks omit it. We stash the id here so we can
     /// fill it back in on downstream serialization (clients expect a string, not null).
@@ -230,32 +335,32 @@ pub struct OpenaiConverter {
 
 impl OpenaiConverter {
     /// Accumulate arguments with duplicate detection for vLLM/CloudRu/Qwen.
-    /// Returns the cleaned tool call with only the new arguments fragment,
+    /// Returns the cleaned function call with only the new arguments fragment,
     /// or None if this is a pure duplicate (same content we already have).
     fn dedup_tool_call_args(
         &mut self,
         tc: &DeltaToolCall,
         _is_completion: bool,
-    ) -> Option<DeltaToolCall> {
+    ) -> Option<DeltaFunctionCall> {
         let args = tc.function.as_ref().and_then(|f| f.arguments.as_deref())?;
         if args.is_empty() {
-            return Some(tc.clone());
+            return tc.function.clone();
         }
 
         let index = tc.index;
         let accumulated = self.tool_call_args.entry(index).or_default();
 
+        // Fresh start: accept whatever arrives without parsing it as JSON.
+        if accumulated.is_empty() {
+            accumulated.push_str(args);
+            return Some(Self::with_args(tc, args));
+        }
+
         // Fragments: always accept
         let Ok(new_json) = serde_json::from_str::<Value>(args) else {
             accumulated.push_str(args);
-            return Some(self.with_args(tc, args));
+            return Some(Self::with_args(tc, args));
         };
-
-        // Fresh start
-        if accumulated.is_empty() {
-            accumulated.push_str(args);
-            return Some(self.with_args(tc, args));
-        }
 
         // When accumulated is complete JSON object
         if accumulated.ends_with('}') {
@@ -264,7 +369,7 @@ impl OpenaiConverter {
             // Continuation fragment starting with comma - skip comma and append delta
             if let Some(delta) = trimmed_args.strip_prefix(',') {
                 accumulated.push_str(delta);
-                return Some(self.with_args(tc, delta));
+                return Some(Self::with_args(tc, delta));
             }
 
             if trimmed_args.starts_with('{') {
@@ -273,7 +378,7 @@ impl OpenaiConverter {
                     // Accumulated is invalid, replace with new
                     accumulated.clear();
                     accumulated.push_str(args);
-                    return Some(self.with_args(tc, args));
+                    return Some(Self::with_args(tc, args));
                 };
 
                 if acc_json.is_object() {
@@ -304,14 +409,14 @@ impl OpenaiConverter {
                     merged.extend(new_keys);
 
                     let merged_json = serde_json::to_string(&merged).unwrap_or_default();
-                    *accumulated = merged_json.clone();
-                    return Some(self.with_args(tc, &merged_json));
+                    *accumulated = merged_json;
+                    return Some(Self::with_args(tc, accumulated));
                 }
             }
 
             // Other continuation fragments
             accumulated.push_str(trimmed_args);
-            return Some(self.with_args(tc, trimmed_args));
+            return Some(Self::with_args(tc, trimmed_args));
         }
 
         // Continuation: emit only suffix if new starts with accumulated
@@ -321,13 +426,13 @@ impl OpenaiConverter {
                 return None;
             }
             accumulated.push_str(delta);
-            return Some(self.with_args(tc, delta));
+            return Some(Self::with_args(tc, delta));
         }
 
         // Overlap check: emit only new keys
         let Ok(acc_json) = serde_json::from_str::<Value>(accumulated) else {
             accumulated.push_str(args);
-            return Some(self.with_args(tc, args));
+            return Some(Self::with_args(tc, args));
         };
 
         let (Some(acc_map), Some(new_map)) = (acc_json.as_object(), new_json.as_object()) else {
@@ -349,18 +454,27 @@ impl OpenaiConverter {
         let mut merged = acc_json.as_object().unwrap().clone();
         merged.extend(new_keys);
         let merged_json = serde_json::to_string(&merged).unwrap_or_default();
-        *accumulated = merged_json.clone();
-        Some(self.with_args(tc, &merged_json))
+        *accumulated = merged_json;
+        Some(Self::with_args(tc, accumulated))
     }
 
-    fn with_args(&self, tc: &DeltaToolCall, args: &str) -> DeltaToolCall {
-        DeltaToolCall {
-            function: Some(DeltaFunctionCall {
-                name: tc.function.as_ref().and_then(|f| f.name.clone()),
-                arguments: Some(args.to_string()),
-            }),
-            ..tc.clone()
+    fn with_args(tc: &DeltaToolCall, args: &str) -> DeltaFunctionCall {
+        DeltaFunctionCall {
+            name: tc.function.as_ref().and_then(|f| f.name.clone()),
+            arguments: Some(args.to_string()),
         }
+    }
+
+    /// Serialize a chunk into an SSE `data:` event without intermediate
+    /// `serde_json::to_string` + `format!` allocations.
+    fn serialize_chunk(chunk: &StreamChunk) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(b"data: ");
+        if serde_json::to_writer(&mut out, chunk).is_err() {
+            return None;
+        }
+        out.extend_from_slice(b"\n\n");
+        Some(out)
     }
 
     /// Clean up tool calls by removing null id/type values from the last tool call chunk.
@@ -373,8 +487,13 @@ impl OpenaiConverter {
     /// CRITICAL: On completion chunks (is_completion=true), we DO NOT emit arguments.
     /// The downstream client has already built complete arguments from incremental chunks.
     /// Emitting arguments on completion would create malformed JSON with duplicates.
-    fn clean_tool_calls(&mut self, chunk: &StreamChunk, is_completion: bool) -> StreamChunk {
-        // Early return if no tool calls to process
+    fn clean_tool_calls<'a>(
+        &mut self,
+        chunk: &'a StreamChunk,
+        is_completion: bool,
+    ) -> Cow<'a, StreamChunk> {
+        // Early return if no tool calls to process — reuse the input unchanged
+        // instead of deep-cloning the whole chunk for every text delta.
         let tool_calls = match chunk
             .choices
             .first()
@@ -382,15 +501,20 @@ impl OpenaiConverter {
             .filter(|tcs| !tcs.is_empty())
         {
             Some(tcs) => tcs,
-            None => return chunk.clone(),
+            None => return Cow::Borrowed(chunk),
         };
 
-        let mut cleaned_tcs: Vec<DeltaToolCall> = Vec::new();
+        let mut cleaned_tcs: Vec<DeltaToolCall> = Vec::with_capacity(tool_calls.len());
 
         for tc in tool_calls {
-            // Cache tool call ID (always)
+            // Cache tool call ID (always), reusing the stored string when it
+            // repeats on continuation chunks.
             if let Some(id) = tc.id.as_ref().filter(|id| !id.is_empty()) {
-                self.tool_call_ids.insert(tc.index, id.clone());
+                let cached = self.tool_call_ids.entry(tc.index).or_default();
+                if cached.as_str() != id.as_str() {
+                    cached.clear();
+                    cached.push_str(id);
+                }
             }
 
             // On completion: just mark as completed, don't emit arguments
@@ -405,11 +529,11 @@ impl OpenaiConverter {
                 })
             } else {
                 // For non-completion chunks, deduplicate arguments normally
-                let Some(deduped_tc) = self.dedup_tool_call_args(tc, is_completion) else {
+                let Some(function) = self.dedup_tool_call_args(tc, is_completion) else {
                     continue;
                 };
-                Self::repair_arguments(&deduped_tc, tc.index);
-                deduped_tc.function
+                Self::repair_arguments(&function, tc.index);
+                Some(function)
             };
 
             // Resolve id/type from prior state if null
@@ -437,17 +561,16 @@ impl OpenaiConverter {
         } else {
             Some(cleaned_tcs)
         };
-        result
+        Cow::Owned(result)
     }
 
     // Extracted helper for JSON repair
-    fn repair_arguments(deduped_tc: &DeltaToolCall, index: usize) -> Option<DeltaFunctionCall> {
-        let func = deduped_tc.function.as_ref()?;
+    fn repair_arguments(func: &DeltaFunctionCall, index: usize) -> Option<DeltaFunctionCall> {
         let args_str = func.arguments.as_ref()?;
 
         // Already valid? Return as-is
-        if serde_json::from_str::<serde_json::Value>(args_str).is_ok() {
-            return deduped_tc.function.clone();
+        if serde_json::from_str::<serde::de::IgnoredAny>(args_str).is_ok() {
+            return Some(func.clone());
         }
 
         let trimmed = args_str.trim_end();
@@ -475,7 +598,7 @@ impl OpenaiConverter {
         ));
 
         for fix in &fixes {
-            if serde_json::from_str::<serde_json::Value>(fix).is_ok() {
+            if serde_json::from_str::<serde::de::IgnoredAny>(fix).is_ok() {
                 tracing::debug!(
                     "Fixed incomplete arguments for tool call index {index}: \"{args_str}\" -> \"{fix}\""
                 );
@@ -524,22 +647,22 @@ impl ChatChunkConverter for OpenaiConverter {
             // Clean up tool calls before serialization (remove null id/type values, validate arguments)
             let cleaned_chunk = self.clean_tool_calls(chunk, true);
             // Serialize this chunk as the final one
-            if let Ok(json_str) = serde_json::to_string(&cleaned_chunk) {
-                return vec![Bytes::from(format!("data: {}\n\n", json_str))];
-            } else {
-                return Vec::new();
-            }
+            return match Self::serialize_chunk(cleaned_chunk.as_ref()) {
+                Some(bytes) => vec![Bytes::from(bytes)],
+                None => Vec::new(),
+            };
         }
 
         // Detect duplicate chunks by comparing content and tool_calls
         let current_content = choice.delta.content.as_deref().unwrap_or("");
         let current_reasoning = choice.delta.reasoning.as_deref().unwrap_or("");
-        let current_tool_calls = choice.delta.tool_calls.clone();
 
         // If chunk ID matches and content+tool_calls are identical, skip (duplicate)
         // Tool call argument chunks must never be treated as duplicates since they carry
         // incremental argument fragments with the same id/content/reasoning as the initial chunk.
-        let has_tool_calls = current_tool_calls
+        let has_tool_calls = choice
+            .delta
+            .tool_calls
             .as_ref()
             .is_some_and(|tcs| !tcs.is_empty());
         let is_duplicate = !has_tool_calls
@@ -547,11 +670,19 @@ impl ChatChunkConverter for OpenaiConverter {
             && current_content == self.last_content
             && current_reasoning == self.last_reasoning;
 
-        // Update state
-        self.last_id = chunk.id.clone();
-        self.last_content = current_content.to_string();
-        self.last_reasoning = current_reasoning.to_string();
-        self.last_tool_calls = current_tool_calls;
+        // Update state, reusing the existing String allocations.
+        if self.last_id.as_str() != chunk.id.as_str() {
+            self.last_id.clear();
+            self.last_id.push_str(&chunk.id);
+        }
+        if self.last_content.as_str() != current_content {
+            self.last_content.clear();
+            self.last_content.push_str(current_content);
+        }
+        if self.last_reasoning.as_str() != current_reasoning {
+            self.last_reasoning.clear();
+            self.last_reasoning.push_str(current_reasoning);
+        }
 
         if is_duplicate {
             return Vec::new();
@@ -561,10 +692,9 @@ impl ChatChunkConverter for OpenaiConverter {
         let cleaned_chunk = self.clean_tool_calls(chunk, false);
 
         // Serialize the chunk back to OpenAI SSE format
-        if let Ok(json_str) = serde_json::to_string(&cleaned_chunk) {
-            vec![Bytes::from(format!("data: {}\n\n", json_str))]
-        } else {
-            vec![]
+        match Self::serialize_chunk(cleaned_chunk.as_ref()) {
+            Some(bytes) => vec![Bytes::from(bytes)],
+            None => Vec::new(),
         }
     }
 
@@ -607,6 +737,27 @@ mod tests {
     use crate::test_helpers::*;
     use bytes::Bytes;
     use tokio_stream::StreamExt;
+
+    async fn run_converter<C: ChatChunkConverter>(
+        converter: UniversalConverter<C>,
+        inputs: Vec<Result<Bytes, Error>>,
+    ) -> Vec<Vec<u8>> {
+        converter
+            .convert(tokio_stream::iter(inputs))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("stream item should succeed").to_vec())
+            .collect()
+    }
+
+    fn joined(output: &[Vec<u8>]) -> String {
+        output
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .collect::<Vec<_>>()
+            .join("")
+    }
 
     #[tokio::test]
     async fn test_single_chunk() {
@@ -681,6 +832,610 @@ mod tests {
 
         // Should process once we have \n\n
         assert!(!output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_multiple_events_in_one_chunk() {
+        let input = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+            make_chunk("chunk-1", "Hello"),
+            make_chunk("chunk-2", "Middle"),
+            make_chunk("chunk-3", "World"),
+        );
+
+        let out = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![Ok(Bytes::from(input))],
+        )
+        .await;
+        assert_eq!(out.len(), 4);
+
+        let text = joined(&out);
+        assert!(text.contains("chunk 1: chunk-1"));
+        assert!(text.contains("chunk 2: chunk-2"));
+        assert!(text.contains("chunk 3: chunk-3"));
+        assert!(text.contains("done: processed 3 chunks"));
+    }
+
+    #[tokio::test]
+    async fn test_chunk_boundary_splits_preserve_output() {
+        let full = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            make_chunk("chunk-1", "Hello"),
+            make_chunk("chunk-2", "世界"),
+        );
+        let bytes = full.as_bytes();
+        let baseline = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![Ok(Bytes::from(full.clone()))],
+        )
+        .await;
+
+        // Every possible two-chunk split, including splits inside JSON,
+        // inside multi-byte UTF-8, and between the two newlines of an event.
+        for split in 1..bytes.len() {
+            let chunks = vec![
+                Ok(Bytes::copy_from_slice(&bytes[..split])),
+                Ok(Bytes::copy_from_slice(&bytes[split..])),
+            ];
+            let out =
+                run_converter(UniversalConverter::new(EchoConverter::default()), chunks).await;
+            assert_eq!(out, baseline, "split at byte {split} changed the output");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_multibyte_utf8_split_across_chunks() {
+        let content = "héllo 😀 мир";
+        let sse = format!("data: {}\n\n", make_chunk("utf8-chunk", content));
+        let bytes = sse.as_bytes();
+
+        let baseline = run_converter(
+            UniversalConverter::new(OpenaiConverter::default()),
+            vec![Ok(Bytes::from(sse.clone()))],
+        )
+        .await;
+        let baseline_text = joined(&baseline);
+        assert!(baseline_text.contains(content), "got: {baseline_text}");
+
+        // Split inside the 4-byte emoji across three chunks.
+        let emoji_start = sse.find('😀').expect("emoji must be present");
+        let chunks = vec![
+            Ok(Bytes::copy_from_slice(&bytes[..emoji_start + 1])),
+            Ok(Bytes::copy_from_slice(
+                &bytes[emoji_start + 1..emoji_start + 3],
+            )),
+            Ok(Bytes::copy_from_slice(&bytes[emoji_start + 3..])),
+        ];
+        let out = run_converter(UniversalConverter::new(OpenaiConverter::default()), chunks).await;
+        assert_eq!(out, baseline);
+        assert!(joined(&out).contains(content));
+
+        // Byte-at-a-time delivery must also reconstruct the event cleanly.
+        let byte_chunks = bytes
+            .iter()
+            .map(|b| Ok(Bytes::copy_from_slice(std::slice::from_ref(b))))
+            .collect();
+        let out = run_converter(
+            UniversalConverter::new(OpenaiConverter::default()),
+            byte_chunks,
+        )
+        .await;
+        assert_eq!(out, baseline);
+    }
+
+    #[tokio::test]
+    async fn test_no_event_chunk_is_buffered_until_completion() {
+        let event = format!("data: {}\n\n", make_chunk("held-chunk", "Hi"));
+        let bytes = event.as_bytes();
+        let split = bytes.len() - 1; // Prefix ends with a single \n, so no event yet.
+        assert!(!bytes[..split].windows(2).any(|w| w == b"\n\n"));
+
+        let baseline = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![Ok(Bytes::from(event.clone()))],
+        )
+        .await;
+        let out = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![
+                Ok(Bytes::copy_from_slice(&bytes[..split])),
+                Ok(Bytes::copy_from_slice(&bytes[split..])),
+            ],
+        )
+        .await;
+        assert_eq!(out, baseline);
+        assert!(joined(&out).contains("chunk 1: held-chunk"));
+    }
+
+    #[tokio::test]
+    async fn test_stream_with_no_complete_event_does_not_panic() {
+        let out = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![Ok(Bytes::from("not an sse event"))],
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert!(joined(&out).contains("done: processed 0 chunks"));
+    }
+
+    #[tokio::test]
+    async fn test_trailing_event_without_blank_line_is_parsed() {
+        let input = format!("data: {}", make_chunk("tail-chunk", "Tail"));
+        let out = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![Ok(Bytes::from(input))],
+        )
+        .await;
+        let text = joined(&out);
+        assert!(text.contains("chunk 1: tail-chunk"), "got: {text}");
+        assert!(text.contains("done: processed 1 chunks"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_huge_line_across_chunks() {
+        let huge = "x".repeat(256 * 1024);
+        let input = format!("data: {}\n\n", make_chunk("huge-chunk", &huge));
+        let bytes = input.into_bytes();
+
+        let baseline = run_converter(
+            UniversalConverter::new(OpenaiConverter::default()),
+            vec![Ok(Bytes::from(bytes.clone()))],
+        )
+        .await;
+        let chunks = bytes
+            .chunks(8192)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        let chunked =
+            run_converter(UniversalConverter::new(OpenaiConverter::default()), chunks).await;
+
+        assert_eq!(chunked, baseline);
+        assert!(joined(&baseline).contains(&huge));
+    }
+
+    #[tokio::test]
+    async fn test_many_events_in_single_chunk() {
+        const N: usize = 2000;
+        let mut input = String::new();
+        for i in 0..N {
+            input.push_str(&format!(
+                "data: {}\n\n",
+                make_chunk(&format!("chunk-{i}"), "x")
+            ));
+        }
+
+        let out = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![Ok(Bytes::from(input))],
+        )
+        .await;
+        assert_eq!(out.len(), N + 1);
+        let text = joined(&out);
+        assert!(text.contains("chunk 1: chunk-0"));
+        assert!(text.contains(&format!("chunk {N}: chunk-{}", N - 1)));
+        assert!(text.contains(&format!("done: processed {N} chunks")));
+    }
+
+    #[tokio::test]
+    async fn test_error_and_done_events_forwarded_verbatim_in_batch() {
+        let error = "data: {\"error\":{\"message\":\"upstream provider error\",\"code\":502}}\n\n";
+        let done = "data: [DONE]\n\n";
+        let input = format!(
+            "data: {}\n\ndata: {}\n\n{}{}",
+            make_chunk("chunk-a", "A"),
+            make_chunk("chunk-b", "B"),
+            error,
+            done,
+        );
+
+        let out = run_converter(
+            UniversalConverter::new(OpenaiPassthrough::default()),
+            vec![Ok(Bytes::from(input))],
+        )
+        .await;
+        assert!(
+            out.iter().any(|b| b == error.as_bytes()),
+            "error event must be forwarded verbatim, got: {out:?}"
+        );
+        assert!(
+            out.iter().any(|b| b == done.as_bytes()),
+            "DONE event must be forwarded verbatim, got: {out:?}"
+        );
+        let text = joined(&out);
+        assert!(text.contains("\"id\":\"chunk-a\""), "got: {text}");
+        assert!(text.contains("\"id\":\"chunk-b\""), "got: {text}");
+    }
+
+    #[derive(Default)]
+    struct MarkerConverter {
+        forwards_done: bool,
+        complete_after_process: bool,
+        seen: usize,
+    }
+
+    impl ChatChunkConverter for MarkerConverter {
+        type OutputEvent = String;
+
+        fn process(&mut self, chunk: &StreamChunk) -> Vec<String> {
+            self.seen += 1;
+            vec![format!("seen {}:{}", self.seen, chunk.id)]
+        }
+
+        fn serialize(&self, event: &String) -> Vec<u8> {
+            format!("data: {}\n\n", event).into_bytes()
+        }
+
+        fn is_completed(&self) -> bool {
+            self.complete_after_process && self.seen > 0
+        }
+
+        fn forwards_done_marker(&self) -> bool {
+            self.forwards_done
+        }
+
+        fn finalize(&mut self) -> Vec<String> {
+            vec!["finalize".to_string()]
+        }
+    }
+
+    #[tokio::test]
+    async fn test_done_marker_not_forwarded_keeps_processing_batch() {
+        let input = format!(
+            "data: {}\n\ndata: [DONE]\n\ndata: {}\n\n",
+            make_chunk("a", "A"),
+            make_chunk("b", "B"),
+        );
+        let converter = MarkerConverter {
+            forwards_done: false,
+            complete_after_process: false,
+            seen: 0,
+        };
+        let out = run_converter(
+            UniversalConverter::new(converter),
+            vec![Ok(Bytes::from(input))],
+        )
+        .await;
+        let text = joined(&out);
+        assert!(!text.contains("[DONE]"), "got: {text}");
+        assert!(text.contains("seen 1:a"), "got: {text}");
+        assert!(text.contains("seen 2:b"), "got: {text}");
+        assert!(text.contains("finalize"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_is_completed_skips_partial_tail_and_finalize() {
+        let input = format!(
+            "data: {}\n\ndata: trailing-without-blank-line",
+            make_chunk("only", "Only"),
+        );
+        let converter = MarkerConverter {
+            forwards_done: true,
+            complete_after_process: true,
+            seen: 0,
+        };
+        let out = run_converter(
+            UniversalConverter::new(converter),
+            vec![Ok(Bytes::from(input))],
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        let text = joined(&out);
+        assert!(text.contains("seen 1:only"), "got: {text}");
+        assert!(!text.contains("finalize"), "got: {text}");
+        assert!(!text.contains("trailing"), "got: {text}");
+    }
+
+    #[test]
+    fn test_is_upstream_error_probe_matches_value_semantics() {
+        let is_error = UniversalConverter::<EchoConverter>::is_upstream_error;
+        assert!(is_error(
+            br#"{"error":{"message":"upstream provider error","code":502}}"#
+        ));
+        assert!(is_error(br#"{"error":null}"#));
+        assert!(is_error(br#"{"error":1,"error":2}"#));
+        assert!(is_error(br#"{"\u0065rror":{"message":"escaped"}}"#));
+        assert!(is_error(br#"{"id":"c","error":"x"}"#));
+
+        assert!(!is_error(br#"{"id":"c","choices":[]}"#));
+        assert!(!is_error(br#"{"data":{"error":"nested"}}"#));
+        assert!(!is_error(br#"[]"#));
+        assert!(!is_error(br#"null"#));
+        assert!(!is_error(br#"not json"#));
+        assert!(!is_error(br#"{"error":"#));
+    }
+
+    #[test]
+    fn test_extract_data_payload_single_line_borrows_and_multiline_joins() {
+        let raw = b"data: {\"a\":1}\n\n";
+        let payload = UniversalConverter::<EchoConverter>::extract_data_payload(raw).unwrap();
+        assert!(matches!(payload, Cow::Borrowed(_)));
+        assert_eq!(payload.as_ref(), b"{\"a\":1}");
+
+        let multiline = b"data: {\"a\":\r\ndata: 1}\r\n\r\n";
+        let payload =
+            UniversalConverter::<EchoConverter>::extract_data_payload(multiline).unwrap();
+        assert!(matches!(payload, Cow::Owned(_)));
+        assert_eq!(payload.as_ref(), b"{\"a\":\n1}");
+
+        assert!(
+            UniversalConverter::<EchoConverter>::extract_data_payload(b"event: ping\n\n")
+                .is_none()
+        );
+        assert!(
+            UniversalConverter::<EchoConverter>::extract_data_payload(b"data:   \n\n")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_openai_converter_serializes_exact_sse_bytes() {
+        let chunk: StreamChunk = serde_json::from_str(&make_chunk("c", "héllo 😀")).unwrap();
+        let mut converter = OpenaiConverter::default();
+        let output = converter.process(&chunk);
+        assert_eq!(output.len(), 1);
+        let expected = format!("data: {}\n\n", make_chunk("c", "héllo 😀")).into_bytes();
+        assert_eq!(output[0].as_ref(), expected.as_slice());
+    }
+
+    fn converter_split_stream_chunks() -> Vec<StreamChunk> {
+        vec![
+            StreamChunk {
+                id: "chatcmpl-split".to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "gpt-4".to_string(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: Some("assistant".to_string()),
+                        content: None,
+                        tool_calls: None,
+                        reasoning: Some("think ".to_string()),
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: None,
+            },
+            StreamChunk {
+                id: "chatcmpl-split".to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "gpt-4".to_string(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: None,
+                        content: Some("héllo 😀 ".to_string()),
+                        tool_calls: None,
+                        reasoning: None,
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: None,
+            },
+            StreamChunk {
+                id: "chatcmpl-split".to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "gpt-4".to_string(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: None,
+                        content: None,
+                        reasoning: None,
+                        tool_calls: Some(vec![DeltaToolCall {
+                            index: 0,
+                            id: Some("call_a".to_string()),
+                            call_type: Some("function".to_string()),
+                            function: Some(DeltaFunctionCall {
+                                name: Some("bash".to_string()),
+                                arguments: Some("{\"command\":\"".to_string()),
+                            }),
+                        }]),
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: None,
+            },
+            StreamChunk {
+                id: "chatcmpl-split".to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "gpt-4".to_string(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: None,
+                        content: None,
+                        reasoning: None,
+                        tool_calls: Some(vec![DeltaToolCall {
+                            index: 0,
+                            id: None,
+                            call_type: None,
+                            function: Some(DeltaFunctionCall {
+                                name: None,
+                                arguments: Some("ls\"}".to_string()),
+                            }),
+                        }]),
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: None,
+            },
+            StreamChunk {
+                id: "chatcmpl-split".to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "gpt-4".to_string(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: Delta::default(),
+                    finish_reason: Some("tool_calls".to_string()),
+                    logprobs: None,
+                }],
+                usage: Some(Usage {
+                    prompt_tokens: 11,
+                    completion_tokens: 7,
+                    total_tokens: 18,
+                    ..Default::default()
+                }),
+            },
+        ]
+    }
+
+    fn chunks_to_sse(chunks: &[StreamChunk]) -> String {
+        let mut input = String::new();
+        for chunk in chunks {
+            input.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::to_string(chunk).unwrap()
+            ));
+        }
+        input.push_str("data: [DONE]\n\n");
+        input
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_converter_chunk_boundaries_preserve_output() {
+        let input = chunks_to_sse(&converter_split_stream_chunks());
+        let bytes = input.as_bytes();
+        let baseline = run_converter(
+            UniversalConverter::new(crate::anthropic::AnthropicStreamConverter::new()),
+            vec![Ok(Bytes::from(input.clone()))],
+        )
+        .await;
+        let baseline_text = joined(&baseline);
+        assert!(baseline_text.contains("héllo 😀"), "{baseline_text}");
+        assert!(baseline_text.contains("message_stop"), "{baseline_text}");
+
+        for size in [1usize, 2, 3, 7, 16, 64] {
+            let chunks = bytes
+                .chunks(size)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            let out = run_converter(
+                UniversalConverter::new(crate::anthropic::AnthropicStreamConverter::new()),
+                chunks,
+            )
+            .await;
+            assert_eq!(out, baseline, "chunk size {size} changed output");
+        }
+    }
+
+    fn parse_sse_events(text: &str) -> Vec<(String, Value)> {
+        text.split("\n\n")
+            .filter(|block| !block.is_empty())
+            .map(|block| {
+                let mut lines = block.lines();
+                let event = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix("event: "))
+                    .expect("event line")
+                    .to_string();
+                let data = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix("data: "))
+                    .expect("data line");
+                (event, serde_json::from_str::<Value>(data).unwrap())
+            })
+            .collect()
+    }
+
+    fn normalize_random_ids(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, val) in map.iter_mut() {
+                    if (key == "created_at" || key == "completed_at") && val.is_number() {
+                        *val = serde_json::json!(0);
+                    } else if (key == "id" || key == "item_id")
+                        && val
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("fc_") || s.starts_with("rs_"))
+                    {
+                        *val = serde_json::json!("<random-id>");
+                    } else {
+                        normalize_random_ids(val);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    normalize_random_ids(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn test_responses_converter_chunk_boundaries_preserve_output() {
+        let input = chunks_to_sse(&converter_split_stream_chunks());
+        let bytes = input.as_bytes();
+        let baseline = run_converter(
+            UniversalConverter::new(crate::responses::ResponsesStreamConverter::new(
+                "resp_split", "msg_split", "gpt-4",
+            )),
+            vec![Ok(Bytes::from(input.clone()))],
+        )
+        .await;
+        let baseline_text = joined(&baseline);
+        assert!(baseline_text.contains("héllo 😀"), "{baseline_text}");
+        assert!(baseline_text.contains("response.completed"), "{baseline_text}");
+        let mut expected_events = parse_sse_events(&baseline_text);
+        for (_, data) in &mut expected_events {
+            normalize_random_ids(data);
+        }
+
+        for size in [1usize, 2, 3, 7, 16, 64] {
+            let chunks = bytes
+                .chunks(size)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            let out = run_converter(
+                UniversalConverter::new(crate::responses::ResponsesStreamConverter::new(
+                    "resp_split", "msg_split", "gpt-4",
+                )),
+                chunks,
+            )
+            .await;
+            let mut events = parse_sse_events(&joined(&out));
+            for (_, data) in &mut events {
+                normalize_random_ids(data);
+            }
+            assert_eq!(events, expected_events, "chunk size {size} changed output");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_many_events_single_chunk() {
+        const N: usize = 20_000;
+        let mut input = String::new();
+        for i in 0..N {
+            input.push_str(&format!(
+                "data: {}\n\n",
+                make_chunk(&format!("bench-{i}"), "token")
+            ));
+        }
+        let input = Bytes::from(input);
+        let started = std::time::Instant::now();
+        let out = run_converter(
+            UniversalConverter::new(EchoConverter::default()),
+            vec![Ok(input)],
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(out.len(), N + 1);
+        println!(
+            "UniversalConverter processed {N} events in {elapsed:?} ({:.0} events/s)",
+            N as f64 / elapsed.as_secs_f64()
+        );
     }
 
     #[tokio::test]

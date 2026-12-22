@@ -297,9 +297,16 @@ where
             };
             buffer.extend_from_slice(&chunk);
             let mut out = Vec::new();
-            while let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
-                let event: Vec<u8> = buffer.drain(..pos + 2).collect();
-                out.extend_from_slice(&process_raw_event(&event, &mut state));
+            // Cursor scan + single compaction: avoids O(n^2) drain shifts when
+            // one chunk carries many small SSE events.
+            let mut start = 0usize;
+            while let Some(rel) = buffer[start..].windows(2).position(|w| w == b"\n\n") {
+                let end = start + rel + 2;
+                out.extend_from_slice(&process_raw_event(&buffer[start..end], &mut state));
+                start = end;
+            }
+            if start > 0 {
+                buffer.drain(..start);
             }
             if !out.is_empty() {
                 yield Ok(Bytes::from(out));
@@ -616,5 +623,38 @@ data: [DONE]
         assert!(text.contains("\"logprobs\":{\"content\":[]}"), "{text}");
         assert!(text.contains("\"future_metric\":{\"x\":1}"), "{text}");
         assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_raw_passthrough_chunk_boundaries_preserve_output() {
+        let input = concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"héllo 😀\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":null,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let collect_text = |stream: Vec<Result<Bytes, Error>>| async move {
+            let out: Vec<_> = openai_raw_passthrough(iter(stream))
+                .filter_map(|r| async move { r.ok() })
+                .collect()
+                .await;
+            out.iter()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .collect::<String>()
+        };
+
+        let whole = collect_text(vec![Ok(Bytes::from(input))]).await;
+        let split_stream: Vec<Result<Bytes, Error>> = input
+            .as_bytes()
+            .chunks(7)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        let split = collect_text(split_stream).await;
+
+        assert_eq!(split, whole);
+        assert!(whole.contains("héllo 😀"), "{whole}");
+        assert!(whole.contains("\"id\":\"call_1\""), "{whole}");
+        assert!(whole.contains("\"type\":\"function\""), "{whole}");
+        assert!(whole.contains("[DONE]"), "{whole}");
     }
 }

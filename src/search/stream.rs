@@ -45,7 +45,7 @@ enum FrameClass {
     /// An upstream error event — forward verbatim (never swallow).
     Error,
     /// Content/reasoning/role — safe to forward immediately.
-    Forward(Bytes),
+    Forward,
     /// Tool-call or finish delta — buffer until the round is classified.
     Hold,
 }
@@ -123,15 +123,20 @@ pub fn drive(
                 };
                 buffer.extend_from_slice(&chunk);
 
-                while let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
-                    let raw: Vec<u8> = buffer.drain(..pos + 2).collect();
+                // Scan complete frames with a cursor and compact the buffer
+                // once per chunk. Draining on every frame made a chunk with
+                // many small events O(n^2) (each drain shifted the remainder).
+                let mut start = 0usize;
+                while let Some(rel) = buffer[start..].windows(2).position(|w| w == b"\n\n") {
+                    let end = start + rel + 2;
+                    let raw: Vec<u8> = buffer[start..end].to_vec();
+                    start = end;
                     match classify_frame(&raw) {
                         FrameClass::Done => {
                             buffered.push(Bytes::from(raw));
                             saw_done = true;
                         }
-                        FrameClass::Error => yield Ok(Bytes::from(raw)),
-                        FrameClass::Forward(b) => yield Ok(b),
+                        FrameClass::Error | FrameClass::Forward => yield Ok(Bytes::from(raw)),
                         FrameClass::Hold => {
                             accumulate_tool_calls(&raw, &mut tool_acc);
                             buffered.push(Bytes::from(raw));
@@ -140,6 +145,9 @@ pub fn drive(
                     if saw_done {
                         break;
                     }
+                }
+                if start > 0 {
+                    buffer.drain(..start);
                 }
                 if saw_done {
                     break;
@@ -253,7 +261,7 @@ pub fn drive(
 /// line) without doing any stateful conversion.
 fn classify_frame(raw: &[u8]) -> FrameClass {
     let Some(payload) = extract_data(raw) else {
-        return FrameClass::Forward(Bytes::from(raw.to_vec()));
+        return FrameClass::Forward;
     };
     let trimmed = trim_ascii(&payload);
     if trimmed == b"[DONE]" {
@@ -261,7 +269,7 @@ fn classify_frame(raw: &[u8]) -> FrameClass {
     }
 
     let Ok(value) = serde_json::from_slice::<Value>(trimmed) else {
-        return FrameClass::Forward(Bytes::from(raw.to_vec()));
+        return FrameClass::Forward;
     };
 
     // Never swallow upstream error events (e.g. OpenRouter's
@@ -292,7 +300,7 @@ fn classify_frame(raw: &[u8]) -> FrameClass {
         return FrameClass::Hold;
     }
 
-    FrameClass::Forward(Bytes::from(raw.to_vec()))
+    FrameClass::Forward
 }
 
 /// Extract the `data:` payload of an SSE event (joined across continuation
@@ -438,7 +446,7 @@ mod tests {
     fn classify_content_forwards() {
         let raw =
             frame(r#"{"id":"c","choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#);
-        assert!(matches!(classify_frame(&raw), FrameClass::Forward(_)));
+        assert!(matches!(classify_frame(&raw), FrameClass::Forward));
     }
 
     #[test]

@@ -120,8 +120,11 @@ impl ModelRoute {
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return bytes;
         };
-        let mut out = String::with_capacity(text.len());
+        let mut out: Option<String> = None;
+        let mut line_start = 0usize;
         for line in text.split_inclusive('\n') {
+            let current_line_start = line_start;
+            line_start += line.len();
             let trimmed = line.trim_start();
             if let Some(payload) = trimmed.strip_prefix("data: ")
                 && let Ok(mut chunk) = serde_json::from_str::<Value>(payload.trim())
@@ -141,13 +144,28 @@ impl ModelRoute {
                     }
                 }
                 if changed {
-                    out.push_str(&format!("data: {chunk}\n"));
+                    let out = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(text.len());
+                        s.push_str(&text[..current_line_start]);
+                        s
+                    });
+                    out.push_str("data: ");
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{chunk}");
+                    out.push('\n');
                     continue;
                 }
             }
-            out.push_str(line);
+            if let Some(out) = out.as_mut() {
+                out.push_str(line);
+            }
         }
-        Bytes::from(out)
+        // No model fields to rewrite: reuse the original chunk instead of
+        // allocating and copying an identical buffer.
+        match out {
+            Some(out) => Bytes::from(out),
+            None => bytes,
+        }
     }
 }
 
@@ -577,22 +595,47 @@ async fn send_request(
     hook_chain: &HookChain,
     session_id: Option<&str>,
 ) -> Result<reqwest::Response> {
-    let request_payload = build_upstream_payload(route, openai_req);
+    let body_bytes = if hook_chain.runs_hooks(HookStage::BeforeUpstream) {
+        let request_payload = build_upstream_payload(route, openai_req);
+        // The hook result must be the payload we send: a `BeforeUpstream` hook
+        // is a transform, and discarding its return value silently disabled
+        // every request-side rewrite (guardrails, routing).
+        let request_payload =
+            hook_chain.execute(HookStage::BeforeUpstream, request_payload, config)?;
+        serde_json::to_vec(&request_payload).map_err(Error::Serialization)?
+    } else {
+        // Fast path: serialize the typed request directly, skipping the
+        // Value round-trip that only existed to feed BeforeUpstream hooks.
+        let url = route.entry.chat_completions_url().unwrap_or_default();
+        build_upstream_payload_bytes_for(openai_req, &url)?
+    };
 
-    // The hook result must be the payload we send: a `BeforeUpstream` hook is
-    // a transform, and discarding its return value silently disabled every
-    // request-side rewrite (guardrails, routing).
-    let request_payload = hook_chain.execute(HookStage::BeforeUpstream, request_payload, config)?;
-
-    send_openai_payload_via(
+    send_payload_bytes_via(
         client,
         config,
         &route.entry,
         openai_req,
-        request_payload,
+        body_bytes,
         session_id,
     )
     .await
+}
+
+fn qwen_tweaks_apply(openai_req: &openai::OpenAIRequest, url: &str) -> bool {
+    url.contains("dashscope") || url.contains("qwen") || openai_req.model.contains("qwen")
+}
+
+/// Serialize directly to request bytes when no hook transforms are involved
+/// (avoids the typed request -> Value -> bytes double pass).
+fn build_upstream_payload_bytes_for(
+    openai_req: &openai::OpenAIRequest,
+    url: &str,
+) -> Result<Vec<u8>> {
+    if qwen_tweaks_apply(openai_req, url) {
+        let value = build_upstream_payload_for(openai_req, url);
+        return serde_json::to_vec(&value).map_err(Error::Serialization);
+    }
+    serde_json::to_vec(openai_req).map_err(Error::Serialization)
 }
 
 /// Serialize a typed request into the upstream JSON payload, applying the
@@ -611,7 +654,7 @@ fn build_upstream_payload_for(openai_req: &openai::OpenAIRequest, url: &str) -> 
     // incremental_output so reasoning/content streams as SSE deltas.
     // `incremental_output` is meaningless for non-streaming requests, so it is
     // only applied when streaming.
-    if url.contains("dashscope") || url.contains("qwen") || openai_req.model.contains("qwen") {
+    if qwen_tweaks_apply(openai_req, url) {
         if openai_req.stream.unwrap_or(false) {
             request_payload["incremental_output"] = serde_json::Value::Bool(true);
         }
@@ -638,15 +681,13 @@ fn build_upstream_payload_for(openai_req: &openai::OpenAIRequest, url: &str) -> 
     request_payload
 }
 
-/// POST an already-built JSON payload to one model entry. Used by the normal
-/// proxy path and by the web-search loop (both send chat-completions requests
-/// to the same endpoint with the same auth).
-pub(crate) async fn send_openai_payload_via(
+/// POST pre-serialized JSON bytes to one model entry.
+async fn send_payload_bytes_via(
     client: &Client,
     config: &Config,
     entry: &crate::providers::Model,
     openai_req: &openai::OpenAIRequest,
-    request_payload: Value,
+    body_bytes: Vec<u8>,
     session_id: Option<&str>,
 ) -> Result<reqwest::Response> {
     let url = entry
@@ -654,7 +695,10 @@ pub(crate) async fn send_openai_payload_via(
         .ok_or_else(|| Error::Internal(format!("model '{}' has no base URL", entry.name)))?;
     tracing::debug!("Sending request to {} for model: {}", url, openai_req.model);
 
-    let mut req_builder = client.post(&url).json(&request_payload);
+    let mut req_builder = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes);
 
     // Note: no per-request `.timeout()` here — a hard total timeout would cut
     // long streaming responses mid-generation. The client's `read_timeout`
@@ -720,8 +764,8 @@ pub(crate) async fn send_openai_request_with_session_via(
     let url = entry
         .chat_completions_url()
         .ok_or_else(|| Error::Internal(format!("model '{}' has no base URL", entry.name)))?;
-    let payload = build_upstream_payload_for(openai_req, &url);
-    send_openai_payload_via(client, config, entry, openai_req, payload, session_id).await
+    let body_bytes = build_upstream_payload_bytes_for(openai_req, &url)?;
+    send_payload_bytes_via(client, config, entry, openai_req, body_bytes, session_id).await
 }
 
 // ===== Web search loop =====
@@ -1667,6 +1711,58 @@ mod tests {
         assert_eq!(route.entry.name, "thinking-model");
         // The client keeps seeing the name it asked for.
         assert_eq!(route.client_model, "thinking-model");
+    }
+
+    #[test]
+    fn restore_sse_rewrites_model_fields() {
+        let config = route_config("chat-model", "thinking-model");
+        let route = ModelRoute::new(&config, "chat-model", false).unwrap();
+
+        let input = Bytes::from("data: {\"id\":\"c\",\"model\":\"upstream\",\"choices\":[]}\n\n");
+        let out = route.restore_sse(input);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("\"model\":\"chat-model\""), "{text}");
+
+        let nested = Bytes::from(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"upstream\"}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"model\":\"upstream\"}}\n\n",
+        );
+        let out = route.restore_sse(nested);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert_eq!(
+            text.matches("\"model\":\"chat-model\"").count(),
+            2,
+            "{text}"
+        );
+        assert!(!text.contains("upstream"), "{text}");
+        assert!(text.contains("message_start"), "{text}");
+        assert!(text.contains("response.completed"), "{text}");
+    }
+
+    #[test]
+    fn restore_sse_without_model_reuses_input() {
+        let config = route_config("chat-model", "thinking-model");
+        let route = ModelRoute::new(&config, "chat-model", false).unwrap();
+
+        let unchanged = Bytes::from("data: {\"id\":\"c\",\"choices\":[]}\n\n");
+        assert_eq!(route.restore_sse(unchanged.clone()), unchanged);
+
+        let invalid_utf8 = Bytes::from_static(b"data: \xff\xfe\n\n");
+        assert_eq!(route.restore_sse(invalid_utf8.clone()), invalid_utf8);
+
+        // Lines before the first rewrite must be preserved when the lazy output
+        // buffer is first allocated at the changed line.
+        let mixed = Bytes::from(
+            "data: {\"id\":\"a\",\"choices\":[]}\n\n\
+             data: {\"id\":\"b\",\"model\":\"upstream\",\"choices\":[]}\n\n",
+        );
+        let out = route.restore_sse(mixed);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(
+            text.starts_with("data: {\"id\":\"a\",\"choices\":[]}\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("\"model\":\"chat-model\""), "{text}");
     }
 
     #[test]

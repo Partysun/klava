@@ -138,13 +138,17 @@ pub fn default_chain(config: &Config) -> HookChain {
         );
     }
 
-    chain
-        .with_hook(HookStage::BeforeTransform, "logging", logging_hook)
-        .with_hook(
+    chain = chain.with_hook(HookStage::BeforeTransform, "logging", logging_hook);
+    // The provider/model line is useful in verbose runs; in the default hot
+    // path it would force every request through a Value round-trip before send.
+    if config.verbose {
+        chain = chain.with_hook(
             HookStage::BeforeUpstream,
             "provider_model",
             provider_model_logging_hook,
-        )
+        );
+    }
+    chain
         // .with_hook(
         //     HookStage::BeforeUpstream,
         //     "upstream_stream",

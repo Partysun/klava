@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.2] - 2026-12-22
+
+### Changed / performance
+
+- **Single-pass request serialization.** The default `BeforeUpstream` hook chain
+  is now empty unless `verbose` (provider/model logging is verbose-only), so
+  `send_request` and nested/search requests serialize the typed request directly
+  to JSON bytes instead of typed -> `Value` -> hook -> bytes. Qwen tweak URLs
+  keep the `Value` path.
+- **O(n) streaming SSE buffering.** `UniversalConverter`, the search streaming
+  loop and raw OpenAI passthrough now use a cursor scan with one buffer
+  compaction per chunk instead of per-event `Vec::drain`; single-line `data:`
+  payloads are borrowed (`Cow`) and upstream error detection is allocation-free.
+- **Anthropic/Responses stream converter allocations reduced**: borrowed-slice
+  tool-argument merging, single preallocated event vector, direct SSE
+  serialization, moved nested `Value` data instead of deep-cloning; no behavior
+  or event-order change.
+- `ModelRoute::restore_sse` now allocates output lazily and returns the original
+  bytes when no model field changes; `OpenaiConverter` avoids full-chunk clones.
+
 ## [0.4.1] - 2026-12-21
 
 ### Fixed
