@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.0] - 2026-12-22
+
+### Changed
+
+- Protocol adapter layer, lossless fast paths, shared klava-wire conformance, durable proxy billing work.
+
 ## [0.4.2] - 2026-12-22
 
 ### Changed / performance
