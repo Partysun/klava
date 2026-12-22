@@ -100,6 +100,16 @@ new_text, n = re.subn(r'(?m)^(\s*"version"\s*:\s*")' + re.escape(old) + r'(")', 
 assert n == 1, "npm/package.json version not found"
 npm.write_text(new_text)
 
+# Cargo.lock: the root package version is part of the lockfile; --locked
+# builds (maturin/CI) require it to match Cargo.toml.
+lock = Path("Cargo.lock")
+text = lock.read_text()
+new_text, n = re.subn(
+    r'(?ms)(\[\[package\]\]\nname = "klava"\nversion = ")[^"]+(")',
+    rf'\g<1>{version}\g<2>', text, count=1)
+assert n == 1, "Cargo.lock root klava package not found"
+lock.write_text(new_text)
+
 # CHANGELOG.md: idempotent; insert a new section under the title.
 cl = Path("CHANGELOG.md")
 text = cl.read_text()
@@ -117,7 +127,7 @@ PY
 bash scripts/check-version.sh
 
 if [ "$commit" -eq 1 ]; then
-  git add Cargo.toml pyproject.toml npm/package.json CHANGELOG.md
+  git add Cargo.toml Cargo.lock pyproject.toml npm/package.json CHANGELOG.md
   git commit -m "release: klava $version"
   if [ "$tag" -eq 1 ]; then
     git tag -a "v$version" -m "klava $version"
