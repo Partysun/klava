@@ -42,10 +42,35 @@ fn tool_argument_delta<'a>(accumulated: &str, args: &'a str) -> Option<&'a str> 
 
 fn message_delta_usage(usage: Option<&Usage>) -> Value {
     match usage {
-        Some(usage) => json!({
-            "input_tokens": usage.prompt_tokens,
-            "output_tokens": usage.completion_tokens
-        }),
+        Some(usage) => {
+            let cached = usage
+                .prompt_tokens_details
+                .as_ref()
+                .map(|d| d.cached_tokens)
+                .unwrap_or(0);
+            let cache_write = usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.extra.get("cache_write_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mut out = json!({
+                "input_tokens": usage.prompt_tokens,
+                "output_tokens": usage.completion_tokens
+            });
+            if cached > 0 {
+                out["cache_read_input_tokens"] = json!(cached);
+            }
+            if cache_write > 0 {
+                out["cache_creation_input_tokens"] = json!(cache_write);
+            }
+            if let Some(obj) = out.as_object_mut() {
+                for (key, value) in &usage.extra {
+                    obj.insert(key.clone(), value.clone());
+                }
+            }
+            out
+        }
         // The Anthropic SDK requires `output_tokens` to be an integer.
         None => json!({ "output_tokens": 0 }),
     }
@@ -1688,6 +1713,46 @@ mod tests {
             .find(|e| e.event_type == "message_delta")
             .expect("message_delta");
         assert_eq!(delta.data["delta"]["stop_reason"], json!("tool_use"));
+    }
+
+    #[test]
+    fn test_message_delta_usage_preserves_cache_details() {
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 50,
+            total_tokens: 1050,
+            prompt_tokens_details: Some(crate::models::openai::PromptTokensDetails {
+                cached_tokens: 800,
+                extra: {
+                    let mut m = serde_json::Map::new();
+                    m.insert("cache_write_tokens".to_string(), json!(100));
+                    m
+                },
+            }),
+            completion_tokens_details: None,
+            ..Default::default()
+        };
+        let value = message_delta_usage(Some(&usage));
+        assert_eq!(value["input_tokens"], json!(1000));
+        assert_eq!(value["output_tokens"], json!(50));
+        assert_eq!(value["cache_read_input_tokens"], json!(800));
+        assert_eq!(value["cache_creation_input_tokens"], json!(100));
+
+        let usage = Usage {
+            prompt_tokens: 5,
+            completion_tokens: 2,
+            total_tokens: 7,
+            extra: {
+                let mut m = serde_json::Map::new();
+                m.insert("cost".to_string(), json!("0.002"));
+                m.insert("future_counter".to_string(), json!(9));
+                m
+            },
+            ..Default::default()
+        };
+        let value = message_delta_usage(Some(&usage));
+        assert_eq!(value["cost"], json!("0.002"));
+        assert_eq!(value["future_counter"], json!(9));
     }
 
     #[test]

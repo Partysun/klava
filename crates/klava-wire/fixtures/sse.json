@@ -1,0 +1,22 @@
+{
+  "cases": [
+    {
+      "name": "chat_split_utf8_and_usage",
+      "stream": "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Привет\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\ndata: [DONE]\n\n",
+      "split_inside": "Привет",
+      "split_offset": 1,
+      "expect_contains": ["Привет", "\"prompt_tokens\":5", "data: [DONE]"],
+      "expect_not_contains": ["\uFFFD"],
+      "usage": {"prompt":5,"completion":1,"cache_read":0,"cache_write":0}
+    },
+    {
+      "name": "chat_usage_frame_split_after_finish",
+      "stream": "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}\n\ndata: [DONE]\n\n",
+      "split_inside": "\"prompt_tokens\"",
+      "split_offset": 5,
+      "expect_contains": ["\"finish_reason\":\"stop\"", "\"completion_tokens\":2", "data: [DONE]"],
+      "expect_not_contains": [],
+      "usage": {"prompt":7,"completion":2,"cache_read":0,"cache_write":0}
+    }
+  ]
+}

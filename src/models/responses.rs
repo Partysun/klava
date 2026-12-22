@@ -260,12 +260,18 @@ pub struct ResponsesOutputContent {
 pub struct ResponsesInputTokensDetails {
     #[serde(rename = "cached_tokens")]
     pub cached_tokens: i32,
+    /// Upstream detail extras (`cache_write_tokens`, future counters) preserved.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponsesOutputTokensDetails {
     #[serde(rename = "reasoning_tokens")]
     pub reasoning_tokens: i32,
+    /// Upstream detail extras (provider counters, future fields) preserved.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +283,10 @@ pub struct ResponsesUsage {
     pub input_tokens_details: ResponsesInputTokensDetails,
     #[serde(rename = "output_tokens_details")]
     pub output_tokens_details: ResponsesOutputTokensDetails,
+    /// Upstream usage fields outside the Responses schema (cost/cost_details/
+    /// currency from gateways, plus future counters) preserved verbatim.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

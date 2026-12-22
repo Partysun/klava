@@ -216,6 +216,10 @@ pub struct Usage {
     pub input_tokens_details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tokens_details: Option<Value>,
+    /// Upstream usage fields outside Anthropic's schema (cost/cost_details/
+    /// currency from gateways, plus future counters) preserved verbatim.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 /// Streaming event types

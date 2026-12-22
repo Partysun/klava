@@ -1,0 +1,12 @@
+{
+  "cases": [
+    {"name":"chat_cache_details","body":{"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":800,"cache_write_tokens":100},"completion_tokens_details":{"reasoning_tokens":30},"server_tool_use":{"web_search_requests":2},"cost":"0.0123"}},"prompt":1000,"completion":50,"cache_read":800,"cache_write":100,"reasoning":30,"web_search":2,"upstream_cost_usd":0.0123,"openai_typed":true},
+    {"name":"chat_cache_clamped","body":{"usage":{"prompt_tokens":10,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":10}}},"prompt":10,"completion":1,"cache_read":10,"cache_write":0,"reasoning":0,"web_search":0,"upstream_cost_usd":null,"openai_typed":false},
+    {"name":"decisions_input_output","body":{"usage":{"input_tokens":476,"output_tokens":70,"cost":0.000019992}},"prompt":476,"completion":70,"cache_read":0,"cache_write":0,"reasoning":0,"web_search":0,"upstream_cost_usd":0.000019992,"openai_typed":false},
+    {"name":"responses_details","body":{"usage":{"input_tokens":500,"output_tokens":20,"input_tokens_details":{"cached_tokens":300,"cache_write_tokens":50},"output_tokens_details":{"reasoning_tokens":7}}},"prompt":500,"completion":20,"cache_read":300,"cache_write":50,"reasoning":7,"web_search":0,"upstream_cost_usd":null,"openai_typed":false},
+    {"name":"anthropic_additive_cache","body":{"usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":800,"cache_creation_input_tokens":100,"server_tool_use":{"web_search_requests":2}}},"prompt":1000,"completion":50,"cache_read":800,"cache_write":100,"reasoning":0,"web_search":2,"upstream_cost_usd":null,"openai_typed":false},
+    {"name":"anthropic_cache_object","body":{"usage":{"input_tokens":10,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":3}}},"prompt":33,"completion":5,"cache_read":0,"cache_write":23,"reasoning":0,"web_search":0,"upstream_cost_usd":null,"openai_typed":false},
+    {"name":"zero_usage","body":{"usage":{"prompt_tokens":0,"completion_tokens":0}},"prompt":0,"completion":0,"cache_read":0,"cache_write":0,"reasoning":0,"web_search":0,"upstream_cost_usd":null,"openai_typed":true},
+    {"name":"null_usage","body":{"usage":null},"null":true}
+  ]
+}

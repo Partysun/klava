@@ -1,15 +1,12 @@
-use crate::anthropic::AnthropicStreamConverter;
-use crate::anthropic::transform::{anthropic_to_openai_with_options, openai_to_anthropic};
 use crate::config::Config;
 use crate::effort::{EffortPolicy, EffortRequest};
 use crate::error::{Error, Result};
 use crate::hooks::{HookChain, HookStage};
 use crate::models::{anthropic, openai};
-use crate::openai_stream::openai_passthrough;
-use crate::responses::ResponsesStreamConverter;
-use crate::responses::{openai_to_responses, responses_to_openai};
+use crate::protocol::{
+    self, ClientApi, Envelope, NormalizeOptions, ParsedRequest, RouteMode, StreamContext,
+};
 use crate::search;
-use crate::stream_converter::UniversalConverter;
 use axum::{
     Extension, Json,
     body::Body,
@@ -177,6 +174,16 @@ fn openai_request_is_reasoning(req: &openai::OpenAIRequest) -> bool {
         .is_some_and(|effort| !matches!(effort, openai::ReasoningEffort::None))
 }
 
+/// Same reasoning-model check from the untouched JSON envelope, so the
+/// lossless Chat fast path can choose a route before typed parsing.
+fn raw_openai_request_is_reasoning(value: &Value) -> bool {
+    value
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .and_then(openai::ReasoningEffort::parse)
+        .is_some_and(|effort| !matches!(effort, openai::ReasoningEffort::None))
+}
+
 /// Whether a Responses request asks for reasoning. Codex sends
 /// `reasoning: {"effort": ...}`; any explicit effort above the default
 /// (`none`/`minimal`) selects the configured reasoning model.
@@ -196,6 +203,15 @@ fn anthropic_request_is_reasoning(req: &anthropic::AnthropicRequest) -> bool {
         .is_some_and(|t| matches!(t, "enabled" | "adaptive"))
 }
 
+/// Same thinking check from the untouched JSON envelope for native fast paths.
+fn raw_anthropic_request_is_reasoning(value: &Value) -> bool {
+    value
+        .get("thinking")
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get("type").and_then(|t| t.as_str()))
+        .is_some_and(|t| matches!(t, "enabled" | "adaptive"))
+}
+
 /// Handler for Anthropic-compatible requests (/v1/messages)
 /// - Parses Anthropic request format
 /// - Transforms to OpenAI for upstream
@@ -209,7 +225,46 @@ pub async fn proxy_anthropic(
 ) -> Result<Response> {
     let session_id = crate::session::from_headers(request.headers());
     let body_bytes = read_body_bytes(request).await?;
-    let anthropic_req: anthropic::AnthropicRequest = serde_json::from_slice(&body_bytes)?;
+    // Keep the lossless envelope for native Messages forwarding; typed parsing
+    // is only needed when hooks/search or Chat fallback translation run.
+    let envelope = Envelope::parse(body_bytes)?;
+
+    // Lossless native Messages fast path: when the route speaks /messages and
+    // no hooks/local-search/extensions need a typed payload, forward the raw
+    // envelope untouched (new fields survive without typed deserialization).
+    if extensions.is_empty()
+        && !config.websearch_available()
+        && !hook_chain.runs_hooks(HookStage::RequestReceived)
+        && let Some(model_name) = envelope.model()
+    {
+        let route = ModelRoute::new(
+            &config,
+            model_name,
+            raw_anthropic_request_is_reasoning(envelope.value()),
+        )?;
+        let plan = protocol::plan_route(&route.entry, ClientApi::Messages, false)?;
+        if plan.mode == RouteMode::NativeRaw {
+            let is_streaming = envelope.stream();
+            return proxy_native_request(
+                &client,
+                &config,
+                &hook_chain,
+                &route,
+                envelope,
+                crate::providers::UpstreamProtocol::Messages,
+                is_streaming,
+                session_id.as_deref(),
+                false,
+            )
+            .await;
+        }
+        // Non-native routes fall through to the typed hook/translation path.
+    }
+
+    let anthropic_req = match ParsedRequest::parse(ClientApi::Messages, &envelope)? {
+        ParsedRequest::Messages(req) => req,
+        _ => return Err(Error::Internal("messages protocol adapter mismatch".into())),
+    };
 
     tracing::debug!(
         "Detected Anthropic format request for model: {}",
@@ -223,7 +278,10 @@ pub async fn proxy_anthropic(
     let anthropic_req = if hook_chain.runs_hooks(HookStage::RequestReceived) {
         let data: Value = serde_json::to_value(&anthropic_req)?;
         let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
-        serde_json::from_value(data)?
+        match ParsedRequest::from_value(ClientApi::Messages, data)? {
+            ParsedRequest::Messages(req) => req,
+            _ => return Err(Error::Internal("messages protocol adapter mismatch".into())),
+        }
     } else {
         anthropic_req
     };
@@ -265,20 +323,18 @@ pub async fn proxy_anthropic(
     // Resolve the route before the transform so provider capabilities like
     // `supports_cache_control` can shape the converted payload.
     let route = ModelRoute::new(&config, &anthropic_req.model, is_reasoning)?;
-    // Native Anthropic Messages upstream: forward the raw payload untouched
-    // (server tools, cache hints, documents, new fields) when the entry
-    // speaks /v1/messages. Extensions need the normalized OpenAI payload, so
-    // fall back to the translated path when any are installed.
-    if route.entry.upstream_protocol() == crate::providers::UpstreamProtocol::Messages
-        && extensions.is_empty()
-    {
-        let raw: Value = serde_json::from_slice(&body_bytes)?;
+    // Capability map: native Messages forwarding when the entry speaks
+    // /v1/messages and no normalization extensions are installed; otherwise
+    // Messages -> Chat fallback translation. Other upstream protocols fail
+    // explicitly with the matching client API path.
+    let plan = protocol::plan_route(&route.entry, ClientApi::Messages, !extensions.is_empty())?;
+    if plan.mode == RouteMode::NativeRaw {
         return proxy_native_request(
             &client,
             &config,
             &hook_chain,
             &route,
-            raw,
+            envelope,
             crate::providers::UpstreamProtocol::Messages,
             is_streaming,
             session_id.as_deref(),
@@ -286,21 +342,9 @@ pub async fn proxy_anthropic(
         )
         .await;
     }
-    if route.entry.upstream_protocol() != crate::providers::UpstreamProtocol::Chat {
-        return Err(Error::Transform(format!(
-            "unsupported_feature: model '{}' is configured for upstream protocol '{}'; \
-             use the matching client API (/v1/{}), not /v1/messages",
-            route.entry.name,
-            route.entry.upstream_protocol().as_str(),
-            route.entry.upstream_protocol().as_str()
-        )));
-    }
-    let openai_req = anthropic_to_openai_with_options(
-        anthropic_req,
-        None,
-        None,
-        route.entry.supports_cache_control,
-    )?;
+    let openai_req = ParsedRequest::Messages(anthropic_req).to_chat(NormalizeOptions {
+        cache_control: route.entry.supports_cache_control,
+    })?;
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
     tracing::debug!(
@@ -327,7 +371,7 @@ pub async fn proxy_anthropic(
             return render_canned(
                 response,
                 is_streaming,
-                ClientFormat::Anthropic,
+                ClientApi::Messages,
                 &hook_chain,
                 &config,
                 &route,
@@ -351,7 +395,7 @@ pub async fn proxy_anthropic(
                 &hook_chain,
                 openai_req,
                 &route,
-                ClientFormat::Anthropic,
+                ClientApi::Messages,
                 None,
                 session_id.as_deref(),
             )
@@ -363,7 +407,7 @@ pub async fn proxy_anthropic(
             &hook_chain,
             openai_req,
             &route,
-            ClientFormat::Anthropic,
+            ClientApi::Messages,
             is_streaming,
             None,
             session_id.as_deref(),
@@ -414,13 +458,65 @@ pub async fn proxy_openai(
 ) -> Result<Response> {
     let session_id = crate::session::from_headers(request.headers());
     let body_bytes = read_body_bytes(request).await?;
-    let openai_req: openai::OpenAIRequest = serde_json::from_slice(&body_bytes)?;
+    let envelope = Envelope::parse(body_bytes)?;
+    let raw_model = envelope.model().map(str::to_string);
+    let is_streaming = envelope.stream();
 
+    // Lossless fast path: when no request hooks/extensions/local search/effort
+    // defaults/Qwen tweaks need a normalized payload, forward the untouched
+    // JSON envelope with only `model` switched + provider headers. Unknown or
+    // newer client fields survive byte-for-byte through this path.
+    if !hook_chain.runs_hooks(HookStage::RequestReceived)
+        && !hook_chain.runs_hooks(HookStage::BeforeUpstream)
+        && extensions.is_empty()
+        && !config.websearch_available()
+        && let Some(model_name) = raw_model.as_deref()
+    {
+        let route = ModelRoute::new(
+            &config,
+            model_name,
+            raw_openai_request_is_reasoning(envelope.value()),
+        )?;
+        let _plan = protocol::plan_route(&route.entry, ClientApi::Chat, false)?;
+        let url = route.entry.chat_completions_url().unwrap_or_default();
+        let upstream_model = route.entry.upstream_model();
+        let qwen = url.contains("dashscope")
+            || url.contains("qwen")
+            || upstream_model.to_ascii_lowercase().contains("qwen");
+        if !route.effort.is_configured() && !qwen {
+            tracing::debug!(
+                "Lossless Chat request for model '{}' routed to entry '{}'",
+                route.client_model,
+                route.entry.name
+            );
+            let response = send_lossless_chat_request(
+                &client,
+                &config,
+                &route,
+                envelope,
+                session_id.as_deref(),
+            )
+            .await?;
+            if !response.status().is_success() {
+                return Err(handle_upstream_error(response).await);
+            }
+            let response = if is_streaming {
+                handle_streaming_openai(response, &config, &route).await?
+            } else {
+                handle_non_streaming_openai(response, &hook_chain, &config, &route).await?
+            };
+            return Ok(response);
+        }
+    }
+
+    let parsed = ParsedRequest::parse(ClientApi::Chat, &envelope)?;
+    let ParsedRequest::Chat(openai_req) = parsed else {
+        return Err(Error::Internal("chat protocol adapter mismatch".into()));
+    };
     tracing::debug!(
         "Detected OpenAI format request for model: {}",
         openai_req.model
     );
-    let is_streaming = openai_req.stream.unwrap_or(false);
 
     // Run hooks on the request (skip the Value round-trip when the only
     // hook is disabled TRACE logging).
@@ -440,15 +536,7 @@ pub async fn proxy_openai(
         &openai_req.model,
         openai_request_is_reasoning(&openai_req),
     )?;
-    if route.entry.upstream_protocol() != crate::providers::UpstreamProtocol::Chat {
-        return Err(Error::Transform(format!(
-            "unsupported_feature: model '{}' is configured for upstream protocol '{}'; \
-             use the matching client API (/v1/{}), not /v1/chat/completions",
-            route.entry.name,
-            route.entry.upstream_protocol().as_str(),
-            route.entry.upstream_protocol().as_str()
-        )));
-    }
+    let _plan = protocol::plan_route(&route.entry, ClientApi::Chat, !extensions.is_empty())?;
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
     tracing::debug!(
@@ -481,7 +569,7 @@ pub async fn proxy_openai(
             return render_canned(
                 response,
                 is_streaming,
-                ClientFormat::OpenAi,
+                ClientApi::Chat,
                 &hook_chain,
                 &config,
                 &route,
@@ -505,7 +593,7 @@ pub async fn proxy_openai(
                 &hook_chain,
                 openai_req,
                 &route,
-                ClientFormat::OpenAi,
+                ClientApi::Chat,
                 None,
                 session_id.as_deref(),
             )
@@ -517,7 +605,7 @@ pub async fn proxy_openai(
             &hook_chain,
             openai_req,
             &route,
-            ClientFormat::OpenAi,
+            ClientApi::Chat,
             is_streaming,
             None,
             session_id.as_deref(),
@@ -553,7 +641,7 @@ pub async fn proxy_openai(
 fn render_canned(
     value: Value,
     client_streaming: bool,
-    format: ClientFormat,
+    format: ClientApi,
     hook_chain: &HookChain,
     config: &Config,
     route: &ModelRoute,
@@ -727,6 +815,49 @@ async fn send_payload_bytes_via(
         .map_err(|e| Error::Upstream(format!("Failed to send request to upstream ({url}): {e} — check provider connectivity with `klava check`")))
 }
 
+/// Forward a lossless Chat request envelope: only the upstream model id and
+/// provider-required headers are added, every other client field is preserved.
+async fn send_lossless_chat_request(
+    client: &Client,
+    config: &Config,
+    route: &ModelRoute,
+    mut envelope: Envelope,
+    session_id: Option<&str>,
+) -> Result<reqwest::Response> {
+    let url = route
+        .entry
+        .chat_completions_url()
+        .ok_or_else(|| Error::Internal(format!("model '{}' has no base URL", route.entry.name)))?;
+    envelope.set_model(&route.upstream_model());
+    let session = crate::session::for_entry_body(&route.entry, session_id, envelope.value());
+    let body_bytes = envelope.into_bytes()?;
+    let mut builder = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes);
+    if let Some(sid) = session {
+        builder = builder.header(crate::session::HEADER, sid);
+    }
+    if url.contains("openrouter") {
+        builder = builder
+            .header("X-OpenRouter-Title", "Klava")
+            .header("X-OpenRouter-Categories", "cli-agent-proxy");
+    }
+    if let Some(headers) = route.entry.get_auth_headers(config).await? {
+        builder = builder.headers(headers);
+    }
+    tracing::debug!(
+        "Sending lossless Chat request to {} for model {}",
+        url,
+        route.upstream_model()
+    );
+    builder.send().await.map_err(|e| {
+        Error::Upstream(format!(
+            "Failed to send request to upstream ({url}): {e} — check provider connectivity with `klava check`"
+        ))
+    })
+}
+
 /// Send a typed OpenAI request through an explicit model entry (or the
 /// configured default when `entry` is `None`). Runs no hooks — this is the
 /// recursion boundary used by nested calls such as web search and model
@@ -770,15 +901,6 @@ pub(crate) async fn send_openai_request_with_session_via(
 
 // ===== Web search loop =====
 
-/// Which client API a search-enabled request came in on, so the loop can
-/// render the final answer back in the right shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClientFormat {
-    OpenAi,
-    Anthropic,
-    Responses,
-}
-
 /// How many search executions one client request may trigger before klava
 /// stops and returns whatever the model has.
 const MAX_SEARCH_ROUNDS: usize = 3;
@@ -796,7 +918,7 @@ async fn proxy_streaming_search(
     hook_chain: &HookChain,
     mut openai_req: openai::OpenAIRequest,
     route: &ModelRoute,
-    format: ClientFormat,
+    format: ClientApi,
     responses_req: Option<&crate::models::responses::ResponsesRequest>,
     session_id: Option<&str>,
 ) -> Result<Response> {
@@ -828,19 +950,8 @@ async fn proxy_streaming_search(
     let route = route.clone();
     let stream = stream.map(move |chunk| chunk.map(|bytes| route.restore_sse(bytes)));
 
-    let converted: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>> = match format {
-        ClientFormat::OpenAi => Box::pin(openai_passthrough(stream)),
-        ClientFormat::Anthropic => {
-            let converter = AnthropicStreamConverter::new();
-            Box::pin(UniversalConverter::new(converter).convert(stream))
-        }
-        ClientFormat::Responses => {
-            let response_id = format!("resp_{}", uuid::Uuid::new_v4().as_simple());
-            let item_id = format!("msg_{}", uuid::Uuid::new_v4().as_simple());
-            let converter = ResponsesStreamConverter::new(response_id, item_id, model);
-            Box::pin(UniversalConverter::new(converter).convert(stream))
-        }
-    };
+    let converted: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>> =
+        protocol::convert_chat_stream(format, StreamContext { model }, stream);
     let _ = responses_req;
     Ok(build_sse_response(converted))
 }
@@ -854,12 +965,13 @@ async fn proxy_native_request(
     config: &Config,
     hook_chain: &HookChain,
     route: &ModelRoute,
-    mut value: Value,
+    envelope: Envelope,
     protocol: crate::providers::UpstreamProtocol,
     is_streaming: bool,
     session_id: Option<&str>,
     run_request_hooks: bool,
 ) -> Result<Response> {
+    let mut value = envelope.into_value();
     if run_request_hooks && hook_chain.runs_hooks(HookStage::RequestReceived) {
         value = hook_chain.execute(HookStage::RequestReceived, value, config)?;
     }
@@ -996,7 +1108,7 @@ async fn proxy_with_search(
     hook_chain: &HookChain,
     mut openai_req: openai::OpenAIRequest,
     route: &ModelRoute,
-    format: ClientFormat,
+    format: ClientApi,
     client_streaming: bool,
     responses_req: Option<&crate::models::responses::ResponsesRequest>,
     session_id: Option<&str>,
@@ -1093,13 +1205,8 @@ async fn proxy_with_search(
                 }
                 search::OwnedCall::Fetch(call) => {
                     tracing::info!("Web fetch [{}]: url={:?}", rounds, call.url);
-                    match search::execute_fetch(
-                        client,
-                        config,
-                        &call.url,
-                        call.format.as_deref(),
-                    )
-                    .await
+                    match search::execute_fetch(client, config, &call.url, call.format.as_deref())
+                        .await
                     {
                         Ok(result) => result,
                         Err(e) => {
@@ -1198,7 +1305,7 @@ fn strip_search_call(mut value: Value) -> Value {
 /// Render the final upstream answer in the client's API shape.
 fn render_final(
     value: Value,
-    format: ClientFormat,
+    format: ClientApi,
     client_streaming: bool,
     responses_req: Option<&crate::models::responses::ResponsesRequest>,
     hook_chain: &HookChain,
@@ -1207,33 +1314,30 @@ fn render_final(
     if client_streaming {
         let bytes = synthetic_openai_sse(&value);
         let upstream = tokio_stream::iter(vec![Ok::<Bytes, Error>(bytes)]);
-        return Ok(match format {
-            ClientFormat::OpenAi => build_sse_response(upstream),
-            ClientFormat::Anthropic => {
-                let converter = AnthropicStreamConverter::new();
-                build_sse_response(UniversalConverter::new(converter).convert(upstream))
-            }
-            ClientFormat::Responses => {
-                let model = value
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let response_id = format!("resp_{}", uuid::Uuid::new_v4().as_simple());
-                let item_id = format!("msg_{}", uuid::Uuid::new_v4().as_simple());
-                let converter = ResponsesStreamConverter::new(response_id, item_id, model);
-                build_sse_response(UniversalConverter::new(converter).convert(upstream))
-            }
-        });
+        if format == ClientApi::Chat {
+            return Ok(build_sse_response(upstream));
+        }
+        let model = value
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let converted = protocol::convert_chat_stream(format, StreamContext { model }, upstream);
+        return Ok(build_sse_response(converted));
     }
 
-    let typed: openai::OpenAIResponse = serde_json::from_value(value.clone())?;
     let body = match format {
-        ClientFormat::OpenAi => value,
-        ClientFormat::Anthropic => serde_json::to_value(openai_to_anthropic(typed)?)?,
-        ClientFormat::Responses => {
-            serde_json::to_value(openai_to_responses(typed, responses_req)?)?
-        }
+        ClientApi::Chat => value,
+        ClientApi::Messages => protocol::render_response(
+            ClientApi::Messages,
+            serde_json::from_value(value.clone())?,
+            None,
+        )?,
+        ClientApi::Responses => protocol::render_response(
+            ClientApi::Responses,
+            serde_json::from_value(value)?,
+            responses_req,
+        )?,
     };
     let body = hook_chain.execute(HookStage::BeforeResponse, body, config)?;
     Ok(Json(body).into_response())
@@ -1337,9 +1441,11 @@ async fn handle_non_streaming_anthropic(
     route: &ModelRoute,
 ) -> Result<Response> {
     let openai_resp: openai::OpenAIResponse = response.json().await?;
-    let anthropic_resp = openai_to_anthropic(openai_resp)?;
-
-    let data: Value = route.restore(serde_json::to_value(anthropic_resp)?);
+    let data: Value = route.restore(protocol::render_response(
+        ClientApi::Messages,
+        openai_resp,
+        None,
+    )?);
     let resp = hook_chain.execute(HookStage::BeforeResponse, data, config)?;
     Ok(Json(resp).into_response())
 }
@@ -1355,13 +1461,13 @@ async fn handle_streaming_anthropic(
         }
     });
 
+    let model = route.client_model.clone();
     let route = route.clone();
     let upstream =
         stream.map(move |result| result.map(|b| route.restore_sse(b)).map_err(Error::Http));
-    let converter = AnthropicStreamConverter::new();
-    let universal = UniversalConverter::new(converter);
-
-    Ok(build_sse_response(universal.convert(upstream)))
+    let stream =
+        protocol::convert_chat_stream(ClientApi::Messages, StreamContext { model }, upstream);
+    Ok(build_sse_response(stream))
 }
 
 // ===== OpenAI-specific handlers =====
@@ -1389,7 +1495,7 @@ async fn handle_streaming_openai(
     let route = route.clone();
     let upstream =
         stream.map(move |result| result.map(|b| route.restore_sse(b)).map_err(Error::Http));
-    let stream = crate::openai_stream::openai_raw_passthrough(Box::pin(upstream));
+    let stream = protocol::raw_chat_stream(Box::pin(upstream));
 
     Ok(build_sse_response(stream))
 }
@@ -1404,9 +1510,11 @@ async fn handle_non_streaming_responses(
     req: Option<crate::models::responses::ResponsesRequest>,
 ) -> Result<Response> {
     let openai_resp: openai::OpenAIResponse = response.json().await?;
-    let responses_resp = openai_to_responses(openai_resp, req.as_ref())?;
-
-    let data: Value = route.restore(serde_json::to_value(responses_resp)?);
+    let data: Value = route.restore(protocol::render_response(
+        ClientApi::Responses,
+        openai_resp,
+        req.as_ref(),
+    )?);
     let resp = hook_chain.execute(HookStage::BeforeResponse, data, config)?;
     Ok(Json(resp).into_response())
 }
@@ -1426,14 +1534,16 @@ pub async fn proxy_responses(
 ) -> Result<Response> {
     let session_id = crate::session::from_headers(request.headers());
     let body_bytes = read_body_bytes(request).await?;
-    // Native OpenAI Responses upstream: decide on the raw JSON before typed
-    // parsing/translation so new Responses fields survive untouched. Only when
-    // no extensions are installed (they expect the normalized OpenAI payload).
+    let envelope = Envelope::parse(body_bytes)?;
+    // Native OpenAI Responses upstream: decide on the raw lossless envelope
+    // before typed parsing/translation so new Responses fields survive
+    // untouched. Only when no extensions are installed (they expect the
+    // normalized OpenAI payload).
     if extensions.is_empty()
-        && let Ok(raw) = serde_json::from_slice::<Value>(&body_bytes)
-        && let Some(raw_model) = raw.get("model").and_then(Value::as_str)
+        && let Some(raw_model) = envelope.model()
     {
-        let raw_reasoning = raw
+        let raw_reasoning = envelope
+            .value()
             .get("reasoning")
             .and_then(|r| r.get("effort"))
             .and_then(Value::as_str)
@@ -1441,16 +1551,13 @@ pub async fn proxy_responses(
         if let Ok(route) = ModelRoute::new(&config, raw_model, raw_reasoning)
             && route.entry.upstream_protocol() == crate::providers::UpstreamProtocol::Responses
         {
-            let is_streaming = raw
-                .get("stream")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let is_streaming = envelope.stream();
             return proxy_native_request(
                 &client,
                 &config,
                 &hook_chain,
                 &route,
-                raw,
+                envelope,
                 crate::providers::UpstreamProtocol::Responses,
                 is_streaming,
                 session_id.as_deref(),
@@ -1459,8 +1566,10 @@ pub async fn proxy_responses(
             .await;
         }
     }
-    let responses_req: crate::models::responses::ResponsesRequest =
-        serde_json::from_slice(&body_bytes)?;
+    let responses_req = match ParsedRequest::parse(ClientApi::Responses, &envelope)? {
+        ParsedRequest::Responses(req) => req,
+        _ => return Err(Error::Internal("responses protocol adapter mismatch".into())),
+    };
 
     tracing::debug!(
         "Detected Responses format request for model: {}",
@@ -1473,7 +1582,10 @@ pub async fn proxy_responses(
     let responses_req = if hook_chain.runs_hooks(HookStage::RequestReceived) {
         let data: Value = serde_json::to_value(&responses_req)?;
         let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
-        serde_json::from_value(data)?
+        match ParsedRequest::from_value(ClientApi::Responses, data)? {
+            ParsedRequest::Responses(req) => req,
+            _ => return Err(Error::Internal("responses protocol adapter mismatch".into())),
+        }
     } else {
         responses_req
     };
@@ -1492,18 +1604,25 @@ pub async fn proxy_responses(
     let is_reasoning = responses_request_is_reasoning(&responses_req);
     let effort = EffortRequest::from_responses(&responses_req);
 
-    let openai_req = responses_to_openai(responses_req.clone())?;
+    let openai_req =
+        ParsedRequest::Responses(responses_req.clone()).to_chat(NormalizeOptions::default())?;
 
     // Route on the model the client sent (see `proxy_openai`).
     let route = ModelRoute::new(&config, &openai_req.model, is_reasoning)?;
-    if route.entry.upstream_protocol() != crate::providers::UpstreamProtocol::Chat {
-        return Err(Error::Transform(format!(
-            "unsupported_feature: model '{}' is configured for upstream protocol '{}'; \
-             use the matching client API (/v1/{}), not /v1/responses",
-            route.entry.name,
-            route.entry.upstream_protocol().as_str(),
-            route.entry.upstream_protocol().as_str()
-        )));
+    let plan = protocol::plan_route(&route.entry, ClientApi::Responses, !extensions.is_empty())?;
+    if plan.mode == RouteMode::NativeRaw {
+        return proxy_native_request(
+            &client,
+            &config,
+            &hook_chain,
+            &route,
+            Envelope::from_value(envelope.value().clone())?,
+            crate::providers::UpstreamProtocol::Responses,
+            is_streaming,
+            session_id.as_deref(),
+            false,
+        )
+        .await;
     }
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
@@ -1532,7 +1651,7 @@ pub async fn proxy_responses(
             return render_canned(
                 response,
                 is_streaming,
-                ClientFormat::Responses,
+                ClientApi::Responses,
                 &hook_chain,
                 &config,
                 &route,
@@ -1549,7 +1668,7 @@ pub async fn proxy_responses(
                 &hook_chain,
                 openai_req,
                 &route,
-                ClientFormat::Responses,
+                ClientApi::Responses,
                 Some(&responses_req),
                 session_id.as_deref(),
             )
@@ -1561,7 +1680,7 @@ pub async fn proxy_responses(
             &hook_chain,
             openai_req,
             &route,
-            ClientFormat::Responses,
+            ClientApi::Responses,
             is_streaming,
             Some(&responses_req),
             session_id.as_deref(),
@@ -1603,18 +1722,11 @@ async fn handle_streaming_responses(
     response: reqwest::Response,
     model: String,
 ) -> Result<Response> {
-    let response_id = format!("resp_{}", uuid::Uuid::new_v4().as_simple());
-    let item_id = format!("msg_{}", uuid::Uuid::new_v4().as_simple());
-
-    let converter = ResponsesStreamConverter::new(response_id, item_id, model);
-    let universal = UniversalConverter::new(converter);
-
     let upstream = response
         .bytes_stream()
         .map(|result| result.map_err(Error::Http));
-
-    let stream = universal.convert(upstream);
-
+    let stream =
+        protocol::convert_chat_stream(ClientApi::Responses, StreamContext { model }, upstream);
     Ok(build_sse_response(stream))
 }
 
@@ -1622,6 +1734,34 @@ async fn handle_streaming_responses(
 mod tests {
     use super::*;
     use crate::models::responses::{ResponsesInput, ResponsesReasoning, ResponsesRequest};
+
+    #[test]
+    fn raw_anthropic_thinking_detection_matches_typed() {
+        assert!(!raw_anthropic_request_is_reasoning(&json!({})));
+        assert!(!raw_anthropic_request_is_reasoning(
+            &json!({"thinking": {"type": "disabled"}})
+        ));
+        assert!(raw_anthropic_request_is_reasoning(
+            &json!({"thinking": {"type": "enabled", "budget_tokens": 1024}})
+        ));
+        assert!(raw_anthropic_request_is_reasoning(
+            &json!({"thinking": {"type": "adaptive"}})
+        ));
+    }
+
+    #[test]
+    fn raw_openai_reasoning_detection_matches_typed_effort() {
+        assert!(!raw_openai_request_is_reasoning(&json!({})));
+        assert!(!raw_openai_request_is_reasoning(
+            &json!({"reasoning_effort": "none"})
+        ));
+        assert!(raw_openai_request_is_reasoning(
+            &json!({"reasoning_effort": "high"})
+        ));
+        assert!(!raw_openai_request_is_reasoning(
+            &json!({"reasoning_effort": "bogus"})
+        ));
+    }
 
     fn responses_req_with_effort(effort: Option<&str>) -> ResponsesRequest {
         ResponsesRequest {

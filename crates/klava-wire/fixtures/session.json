@@ -1,0 +1,21 @@
+{
+  "cases": [
+    {
+      "name": "explicit_header_wins",
+      "headers": [["x-session-id", "other-session"], ["commandcode-session-id", "explicit-session"]],
+      "body": {"model": "m", "messages": [{"role": "user", "content": "hello"}]},
+      "user": "user-a",
+      "explicit": "explicit-session"
+    },
+    {
+      "name": "derived_stable_per_conversation",
+      "headers": [],
+      "body": {"model": "m", "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hello"}]},
+      "later_body": {"model": "m", "messages": [{"role": "system", "content": "other sys"}, {"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "next"}]},
+      "other_body": {"model": "m", "messages": [{"role": "user", "content": "different"}]},
+      "user": "user-a",
+      "other_user": "user-b",
+      "explicit": null
+    }
+  ]
+}

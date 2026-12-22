@@ -73,13 +73,33 @@ fn usage_to_json(usage: &Usage) -> Value {
         .as_ref()
         .map(|d| d.reasoning_tokens)
         .unwrap_or(0);
-    json!({
+    let mut input_details = serde_json::Map::new();
+    input_details.insert("cached_tokens".to_string(), json!(cached_tokens));
+    if let Some(details) = usage.prompt_tokens_details.as_ref() {
+        for (key, value) in &details.extra {
+            input_details.insert(key.clone(), value.clone());
+        }
+    }
+    let mut output_details = serde_json::Map::new();
+    output_details.insert("reasoning_tokens".to_string(), json!(reasoning_tokens));
+    if let Some(details) = usage.completion_tokens_details.as_ref() {
+        for (key, value) in &details.extra {
+            output_details.insert(key.clone(), value.clone());
+        }
+    }
+    let mut out = json!({
         "input_tokens": usage.prompt_tokens,
         "output_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
-        "input_tokens_details": { "cached_tokens": cached_tokens },
-        "output_tokens_details": { "reasoning_tokens": reasoning_tokens }
-    })
+        "input_tokens_details": input_details,
+        "output_tokens_details": output_details
+    });
+    if let Some(obj) = out.as_object_mut() {
+        for (key, value) in &usage.extra {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    out
 }
 
 /// Converts OpenAI ChatCompletion SSE chunks into Responses API SSE events.
@@ -1717,13 +1737,26 @@ mod tests {
                 total_tokens: 15,
                 prompt_tokens_details: Some(PromptTokensDetails {
                     cached_tokens: 4,
-                    ..Default::default()
+                    extra: {
+                        let mut m = serde_json::Map::new();
+                        m.insert("cache_write_tokens".to_string(), json!(2));
+                        m
+                    },
                 }),
                 completion_tokens_details: Some(CompletionTokensDetails {
                     reasoning_tokens: 2,
-                    ..Default::default()
+                    extra: {
+                        let mut m = serde_json::Map::new();
+                        m.insert("future_output_detail".to_string(), json!(6));
+                        m
+                    },
                 }),
-                ..Default::default()
+                extra: {
+                    let mut m = serde_json::Map::new();
+                    m.insert("cost".to_string(), json!("0.003"));
+                    m.insert("future_counter".to_string(), json!(7));
+                    m
+                },
             }),
         };
         assert!(conv.process(&usage_chunk).is_empty());
@@ -1753,6 +1786,20 @@ mod tests {
         assert_eq!(
             completed.data["response"]["usage"]["output_tokens_details"]["reasoning_tokens"],
             json!(2)
+        );
+        assert_eq!(
+            completed.data["response"]["usage"]["input_tokens_details"]["cache_write_tokens"],
+            json!(2)
+        );
+        assert_eq!(
+            completed.data["response"]["usage"]["output_tokens_details"]["future_output_detail"],
+            json!(6)
+        );
+        // Upstream usage extras (cost/breakdown/future counters) pass through.
+        assert_eq!(completed.data["response"]["usage"]["cost"], json!("0.003"));
+        assert_eq!(
+            completed.data["response"]["usage"]["future_counter"],
+            json!(7)
         );
     }
 

@@ -15,6 +15,7 @@ pub mod extensions;
 pub mod hooks;
 pub mod models;
 pub mod openai_stream;
+pub mod protocol;
 pub mod providers;
 pub mod proxy;
 pub mod responses;
@@ -34,3 +35,6 @@ pub mod qwen_auth;
 pub mod klava_auth;
 
 pub use config::Config;
+
+#[cfg(test)]
+mod wire_conformance;

@@ -54,12 +54,20 @@ printed instead.
 
 ### Releasing (maintainers)
 
-Version and tag come from `Cargo.toml` `[package]` — bump it, plus
-`pyproject.toml` and `npm/package.json` (the test pipeline runs
-`scripts/check-version.sh` and fails on drift), then tag `v<version>`. The
-Woodpecker pipelines build and publish PyPI wheels/sdist and the npm platform
-packages per agent OS; both registries skip files that already exist, so a
-re-run of the same tag is safe.
+One command bumps `Cargo.toml [package]`, `pyproject.toml`, `npm/package.json`
+and `CHANGELOG.md`, verifies they agree, commits and creates the tag:
+
+```bash
+bash scripts/release.sh 0.5.0 --notes "short release summary"
+# push branch + tag to trigger the Woodpecker publish pipeline:
+bash scripts/release.sh 0.5.0 --notes "short release summary" --push
+```
+
+Use `--dry-run` to preview, `--no-commit` to prepare files only, and
+`--allow-dirty` if the tree already has deliberate changes. The Woodpecker
+pipelines build and publish PyPI wheels/sdist and the npm platform packages per
+agent OS; both registries skip files that already exist, so a re-run of the same
+tag is safe.
 
 ### Launch AI Code Agent
 

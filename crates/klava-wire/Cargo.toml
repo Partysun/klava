@@ -1,10 +1,10 @@
 [package]
 name = "klava-wire"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Partysun/klava"
-description = "Shared wire helpers for klava proxies: CommandCode session IDs and search backends."
+description = "Shared wire contract for Klava hosts: protocol/provider surfaces, usage parsing, sessions, search backends and conformance fixtures."
 
 [dependencies]
 http = "1"

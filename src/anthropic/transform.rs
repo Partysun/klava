@@ -172,6 +172,16 @@ pub fn anthropic_to_openai_with_options(
     if let Some(metadata) = req.metadata {
         extra.insert("metadata".to_string(), metadata);
     }
+    // `service_tier` has the same Chat Completions spelling when present.
+    if let Some(value) = req.extra.get("service_tier").filter(|v| v.is_string()) {
+        extra.insert("service_tier".to_string(), value.clone());
+    }
+    // `top_k` is not part of OpenAI's strict schema, but OpenAI-compatible
+    // providers (OpenRouter, vLLM, Ollama, ...) use the same top-level name;
+    // preserve the Anthropic knob instead of dropping it on fallback.
+    if let Some(top_k) = req.top_k {
+        extra.insert("top_k".to_string(), json!(top_k));
+    }
 
     Ok(openai::OpenAIRequest {
         model,
@@ -510,9 +520,14 @@ pub fn openai_to_anthropic(resp: openai::OpenAIResponse) -> Result<anthropic::An
             input_tokens: resp.usage.prompt_tokens,
             output_tokens: resp.usage.completion_tokens,
             input_tokens_details: resp.usage.prompt_tokens_details.as_ref().map(|d| {
+                let cache_write = d
+                    .extra
+                    .get("cache_write_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 json!({
                     "cache_read_input_tokens": d.cached_tokens,
-                    "cache_creation_input_tokens": 0,
+                    "cache_creation_input_tokens": cache_write,
                 })
             }),
             output_tokens_details: resp.usage.completion_tokens_details.as_ref().map(|d| {
@@ -520,6 +535,7 @@ pub fn openai_to_anthropic(resp: openai::OpenAIResponse) -> Result<anthropic::An
                     "thinking_tokens": d.reasoning_tokens,
                 })
             }),
+            extra: resp.usage.extra,
         },
     })
 }
@@ -909,6 +925,20 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_to_openai_forwards_top_k() {
+        let req = anthropic_request_with(json!({"top_k": 40}));
+        let out = anthropic_to_openai(req, None, None).unwrap();
+        assert_eq!(out.extra["top_k"], json!(40));
+    }
+
+    #[test]
+    fn anthropic_to_openai_forwards_service_tier_when_string() {
+        let req = anthropic_request_with(json!({"service_tier": "flex"}));
+        let out = anthropic_to_openai(req, None, None).unwrap();
+        assert_eq!(out.extra["service_tier"], json!("flex"));
+    }
+
+    #[test]
     fn anthropic_to_openai_forwards_tool_choice_and_metadata() {
         let req = anthropic_request_with(json!({
             "tools": [{
@@ -1059,6 +1089,87 @@ mod tests {
         assert_eq!(output_details["thinking_tokens"], 3);
         let input_details = anthropic_resp.usage.input_tokens_details.as_ref().unwrap();
         assert_eq!(input_details["cache_read_input_tokens"], 7);
+    }
+
+    #[test]
+    fn openai_to_anthropic_preserves_cache_creation_details() {
+        let resp = openai::OpenAIResponse {
+            id: "chatcmpl-abc".to_string(),
+            object: "chat.completion".to_string(),
+            created: 0,
+            model: "m".to_string(),
+            choices: vec![openai::Choice {
+                index: 0,
+                message: openai::ChoiceMessage {
+                    role: "assistant".to_string(),
+                    content: Some("hi".to_string()),
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: openai::Usage {
+                prompt_tokens: 1000,
+                completion_tokens: 50,
+                total_tokens: 1050,
+                prompt_tokens_details: Some(openai::PromptTokensDetails {
+                    cached_tokens: 800,
+                    extra: {
+                        let mut m = serde_json::Map::new();
+                        m.insert("cache_write_tokens".to_string(), json!(100));
+                        m
+                    },
+                }),
+                completion_tokens_details: None,
+                ..Default::default()
+            },
+            system_fingerprint: None,
+        };
+        let out = openai_to_anthropic(resp).unwrap();
+        let details = out.usage.input_tokens_details.as_ref().unwrap();
+        assert_eq!(details["cache_read_input_tokens"], json!(800));
+        assert_eq!(details["cache_creation_input_tokens"], json!(100));
+    }
+
+    #[test]
+    fn openai_to_anthropic_preserves_extra_usage_fields() {
+        let resp = openai::OpenAIResponse {
+            id: "chatcmpl-abc".to_string(),
+            object: "chat.completion".to_string(),
+            created: 0,
+            model: "m".to_string(),
+            choices: vec![openai::Choice {
+                index: 0,
+                message: openai::ChoiceMessage {
+                    role: "assistant".to_string(),
+                    content: Some("hi".to_string()),
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: openai::Usage {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+                extra: {
+                    let mut m = serde_json::Map::new();
+                    m.insert("cost".to_string(), json!("0.001"));
+                    m.insert("currency".to_string(), json!("RUB"));
+                    m.insert("future_counter".to_string(), json!(3));
+                    m
+                },
+                ..Default::default()
+            },
+            system_fingerprint: None,
+        };
+        let out = openai_to_anthropic(resp).unwrap();
+        assert_eq!(out.usage.extra["cost"], json!("0.001"));
+        assert_eq!(out.usage.extra["currency"], json!("RUB"));
+        assert_eq!(out.usage.extra["future_counter"], json!(3));
+        let wire = serde_json::to_value(&out).unwrap();
+        assert_eq!(wire["usage"]["cost"], json!("0.001"));
+        assert_eq!(wire["usage"]["future_counter"], json!(3));
     }
 
     #[test]

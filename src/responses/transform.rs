@@ -361,6 +361,21 @@ pub fn responses_to_openai(req: ResponsesRequest) -> Result<openai::OpenAIReques
     // exposes as siblings: `parallel_tool_calls` and `text.format`
     // (→ `response_format`). `OpenAIRequest.extra` is flattened on serialize.
     let mut extra = serde_json::Map::new();
+    // Forward Responses fields that have the same Chat Completions spelling
+    // instead of silently dropping them on the fallback path.
+    for key in [
+        "metadata",
+        "user",
+        "service_tier",
+        "store",
+        "max_tool_calls",
+        "prompt_cache_key",
+        "safety_identifier",
+    ] {
+        if let Some(value) = req.extra.get(key) {
+            extra.insert(key.to_string(), value.clone());
+        }
+    }
     if let Some(v) = req.extra.get("parallel_tool_calls") {
         extra.insert("parallel_tool_calls".to_string(), v.clone());
     }
@@ -563,6 +578,18 @@ pub fn openai_to_responses(
         .as_ref()
         .map(|d| d.reasoning_tokens)
         .unwrap_or(0);
+    let input_detail_extra = resp
+        .usage
+        .prompt_tokens_details
+        .as_ref()
+        .map(|d| d.extra.clone())
+        .unwrap_or_default();
+    let output_detail_extra = resp
+        .usage
+        .completion_tokens_details
+        .as_ref()
+        .map(|d| d.extra.clone())
+        .unwrap_or_default();
 
     Ok(responses::ResponsesResponse {
         id,
@@ -600,10 +627,13 @@ pub fn openai_to_responses(
             total_tokens: resp.usage.total_tokens as i32,
             input_tokens_details: responses::ResponsesInputTokensDetails {
                 cached_tokens: cached_tokens as i32,
+                extra: input_detail_extra,
             },
             output_tokens_details: responses::ResponsesOutputTokensDetails {
                 reasoning_tokens: reasoning_tokens as i32,
+                extra: output_detail_extra,
             },
+            extra: resp.usage.extra,
         },
         max_output_tokens_field: max_output_tokens,
         max_tool_calls: None,
@@ -1337,6 +1367,97 @@ mod tests {
             }
             other => panic!("expected multimodal content, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn responses_to_openai_forwards_chat_compatible_extra_fields() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4",
+            "input": "hi",
+            "metadata": {"session": "abc"},
+            "user": "u-1",
+            "service_tier": "flexible",
+            "store": true,
+            "max_tool_calls": 3,
+            "prompt_cache_key": "cache-1",
+            "safety_identifier": "safe-1"
+        }))
+        .unwrap();
+        let out = responses_to_openai(req).unwrap();
+        assert_eq!(out.extra["metadata"]["session"], json!("abc"));
+        assert_eq!(out.extra["user"], json!("u-1"));
+        assert_eq!(out.extra["service_tier"], json!("flexible"));
+        assert_eq!(out.extra["store"], json!(true));
+        assert_eq!(out.extra["max_tool_calls"], json!(3));
+        assert_eq!(out.extra["prompt_cache_key"], json!("cache-1"));
+        assert_eq!(out.extra["safety_identifier"], json!("safe-1"));
+    }
+
+    #[test]
+    fn openai_to_responses_preserves_extra_usage_fields() {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4",
+            "input": "hi"
+        }))
+        .unwrap();
+        req.extra = json!({});
+        let resp = openai::OpenAIResponse {
+            id: "resp_orig".to_string(),
+            object: "chat.completion".to_string(),
+            created: 0,
+            model: "m".to_string(),
+            choices: vec![openai::Choice {
+                index: 0,
+                message: openai::ChoiceMessage {
+                    role: "assistant".to_string(),
+                    content: Some("hi".to_string()),
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: openai::Usage {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+                prompt_tokens_details: Some(openai::PromptTokensDetails {
+                    cached_tokens: 4,
+                    extra: {
+                        let mut m = serde_json::Map::new();
+                        m.insert("cache_write_tokens".to_string(), json!(2));
+                        m.insert("future_input_detail".to_string(), json!(5));
+                        m
+                    },
+                }),
+                completion_tokens_details: Some(openai::CompletionTokensDetails {
+                    reasoning_tokens: 1,
+                    extra: {
+                        let mut m = serde_json::Map::new();
+                        m.insert("future_output_detail".to_string(), json!(6));
+                        m
+                    },
+                }),
+                extra: {
+                    let mut m = serde_json::Map::new();
+                    m.insert("cost".to_string(), json!("0.001"));
+                    m.insert("future_counter".to_string(), json!(3));
+                    m
+                },
+            },
+            system_fingerprint: None,
+        };
+        let out = openai_to_responses(resp, Some(&req)).unwrap();
+        assert_eq!(out.usage.extra["cost"], json!("0.001"));
+        assert_eq!(out.usage.extra["future_counter"], json!(3));
+        assert_eq!(out.usage.input_tokens_details.extra["cache_write_tokens"], json!(2));
+        assert_eq!(out.usage.input_tokens_details.extra["future_input_detail"], json!(5));
+        assert_eq!(out.usage.output_tokens_details.extra["future_output_detail"], json!(6));
+        let wire = serde_json::to_value(&out).unwrap();
+        assert_eq!(wire["usage"]["cost"], json!("0.001"));
+        assert_eq!(wire["usage"]["future_counter"], json!(3));
+        assert_eq!(wire["usage"]["input_tokens_details"]["cache_write_tokens"], json!(2));
+        assert_eq!(wire["usage"]["input_tokens_details"]["future_input_detail"], json!(5));
+        assert_eq!(wire["usage"]["output_tokens_details"]["future_output_detail"], json!(6));
     }
 
     #[test]

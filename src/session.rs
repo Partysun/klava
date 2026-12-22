@@ -15,7 +15,7 @@ use crate::models::openai::OpenAIRequest;
 use crate::providers::Model;
 use klava_wire::session;
 
-pub use klava_wire::session::{HEADER, HEADER_LOWER, valid};
+pub use klava_wire::session::{HEADER, HEADER_LOWER, endpoint_requires_session, valid};
 
 /// First valid session id supplied by the client through a CommandCode
 /// accepted header.

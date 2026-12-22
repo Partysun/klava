@@ -1,0 +1,370 @@
+{
+  "endpoints": [
+    {
+      "name": "chat_post",
+      "method": "POST",
+      "path": "/chat/completions?foo=1",
+      "surface": "chat_completions",
+      "streaming": true,
+      "allowed": true,
+      "model_post": true,
+      "stream_schema": "chat"
+    },
+    {
+      "name": "messages_post",
+      "method": "POST",
+      "path": "/messages",
+      "surface": "messages",
+      "streaming": true,
+      "allowed": true,
+      "model_post": true,
+      "stream_schema": "messages"
+    },
+    {
+      "name": "responses_post",
+      "method": "POST",
+      "path": "/responses",
+      "surface": "responses",
+      "streaming": true,
+      "allowed": true,
+      "model_post": true,
+      "stream_schema": "responses"
+    },
+    {
+      "name": "decisions_alpha_post",
+      "method": "POST",
+      "path": "/alpha/decisions?x=1",
+      "surface": "decisions",
+      "streaming": false,
+      "allowed": true,
+      "model_post": true,
+      "stream_schema": "other"
+    },
+    {
+      "name": "decisions_blockrun_post",
+      "method": "POST",
+      "path": "/decisions",
+      "surface": "decisions",
+      "streaming": false,
+      "allowed": true,
+      "model_post": true,
+      "stream_schema": "other"
+    },
+    {
+      "name": "decisions_commandcode_post",
+      "method": "POST",
+      "path": "/systemone",
+      "surface": "decisions",
+      "streaming": false,
+      "allowed": true,
+      "model_post": true,
+      "stream_schema": "other"
+    },
+    {
+      "name": "video_create_post",
+      "method": "POST",
+      "path": "/videos",
+      "surface": "video_create",
+      "streaming": false,
+      "allowed": true,
+      "model_post": true,
+      "stream_schema": "other"
+    },
+    {
+      "name": "video_status_get",
+      "method": "GET",
+      "path": "/videos/job-1?x=1",
+      "surface": "video_status",
+      "streaming": false,
+      "allowed": true,
+      "model_post": false,
+      "stream_schema": "other"
+    },
+    {
+      "name": "models_get",
+      "method": "GET",
+      "path": "/models",
+      "surface": "other",
+      "streaming": false,
+      "allowed": false,
+      "model_post": false,
+      "stream_schema": "other"
+    },
+    {
+      "name": "video_content_get",
+      "method": "GET",
+      "path": "/videos/job-1/content",
+      "surface": "other",
+      "streaming": false,
+      "allowed": false,
+      "model_post": false,
+      "stream_schema": "other"
+    },
+    {
+      "name": "chat_get",
+      "method": "GET",
+      "path": "/chat/completions",
+      "surface": "chat_completions",
+      "streaming": true,
+      "allowed": false,
+      "model_post": false,
+      "stream_schema": "chat"
+    },
+    {
+      "name": "chat_delete",
+      "method": "DELETE",
+      "path": "/chat/completions",
+      "surface": "chat_completions",
+      "streaming": true,
+      "allowed": false,
+      "model_post": false,
+      "stream_schema": "chat"
+    },
+    {
+      "name": "prefixed_chat_post",
+      "method": "POST",
+      "path": "/foo/chat/completions",
+      "surface": "chat_completions",
+      "streaming": true,
+      "allowed": false,
+      "model_post": true,
+      "stream_schema": "chat"
+    }
+  ],
+  "providers": [
+    {
+      "provider": "openrouter",
+      "canonical": "openrouter",
+      "input_path": "/alpha/decisions?x=1",
+      "mapped_path": "/alpha/decisions?x=1",
+      "models_path": "/models",
+      "catalog_auth": true,
+      "openrouter_catalog": true,
+      "requires_session": false,
+      "jigor_backend": "openrouter"
+    },
+    {
+      "provider": "command-code",
+      "canonical": "commandcode",
+      "input_path": "/alpha/decisions?x=1",
+      "mapped_path": "/systemone?x=1",
+      "models_path": "/models?view=client",
+      "catalog_auth": true,
+      "openrouter_catalog": false,
+      "requires_session": true,
+      "jigor_backend": "commandcode"
+    },
+    {
+      "provider": "BlockRun",
+      "canonical": "blockrun",
+      "input_path": "/alpha/decisions?x=1",
+      "mapped_path": "/decisions?x=1",
+      "models_path": "/models",
+      "catalog_auth": false,
+      "openrouter_catalog": false,
+      "requires_session": false,
+      "jigor_backend": null
+    }
+  ],
+  "provider_wire": {
+    "commandcode_request": {
+      "input": {
+        "model": "m",
+        "provider": {
+          "sort": "price"
+        },
+        "service_tier": "default",
+        "transforms": [
+          "x"
+        ],
+        "route": "fallback",
+        "models": [
+          "a"
+        ],
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "expected": {
+        "model": "m",
+        "stream_options": {
+          "include_usage": true
+        }
+      }
+    },
+    "blockrun_request": {
+      "input": {
+        "model": "m",
+        "provider": {},
+        "service_tier": "default",
+        "transforms": [],
+        "stream_options": {
+          "include_usage": true,
+          "foo": 1
+        }
+      },
+      "expected": {
+        "model": "m",
+        "stream_options": {
+          "foo": 1
+        }
+      }
+    },
+    "blockrun_decisions_request": {
+      "input": {
+        "model": "m",
+        "state": {
+          "ticket": "charged twice"
+        },
+        "questions": {
+          "urgent": {
+            "type": "noul",
+            "instructions": "Today?"
+          },
+          "team": {
+            "type": "choice",
+            "instructions": "Which team?",
+            "criteria": {
+              "billing": "payments",
+              "none": null
+            }
+          },
+          "anger": {
+            "type": "score",
+            "instructions": "How angry?",
+            "criteria": [
+              "calm",
+              "furious"
+            ]
+          }
+        }
+      },
+      "expected": {
+        "model": "m",
+        "input": {
+          "ticket": "charged twice"
+        },
+        "questions": [
+          {
+            "name": "anger",
+            "type": "score",
+            "instructions": "How angry?",
+            "levels": [
+              {
+                "label": "calm",
+                "description": "calm"
+              },
+              {
+                "label": "furious",
+                "description": "furious"
+              }
+            ]
+          },
+          {
+            "name": "team",
+            "type": "choice",
+            "instructions": "Which team?",
+            "choices": [
+              {
+                "value": "billing",
+                "description": "payments"
+              },
+              {
+                "value": "none",
+                "description": "none"
+              }
+            ]
+          },
+          {
+            "name": "urgent",
+            "type": "predicate",
+            "instructions": "Today?"
+          }
+        ]
+      }
+    },
+    "blockrun_decisions_response": {
+      "input": {
+        "model": "gpt-6-luna",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "urgent",
+            "probability": 0.96
+          },
+          {
+            "type": "choice",
+            "name": "team",
+            "choice": "billing",
+            "probabilities": [
+              {
+                "value": "billing",
+                "probability": 1.0
+              }
+            ],
+            "confidence": 1.0
+          },
+          {
+            "type": "score",
+            "name": "anger",
+            "score": 1.52,
+            "confidence": 0.28,
+            "probabilities": [
+              {
+                "value": 0,
+                "label": "calm",
+                "probability": 0.01
+              },
+              {
+                "value": 1,
+                "label": "annoyed",
+                "probability": 0.71
+              }
+            ]
+          }
+        ],
+        "usage": {
+          "input_tokens": 408,
+          "output_tokens": 0
+        }
+      },
+      "expected": {
+        "model": "gpt-6-luna",
+        "answers": {
+          "urgent": {
+            "type": "noul",
+            "noul": 0.96
+          },
+          "team": {
+            "type": "choice",
+            "choice": "billing",
+            "probabilities": [
+              {
+                "value": "billing",
+                "probability": 1.0
+              }
+            ],
+            "confidence": 1.0
+          },
+          "anger": {
+            "type": "score",
+            "score": 1.52,
+            "confidence": 0.28,
+            "probabilities": {
+              "0": 0.01,
+              "1": 0.71
+            },
+            "legend": {
+              "0": "calm",
+              "1": "annoyed"
+            }
+          }
+        },
+        "usage": {
+          "input_tokens": 408,
+          "output_tokens": 0
+        }
+      }
+    }
+  }
+}
