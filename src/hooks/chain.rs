@@ -1,6 +1,5 @@
 use crate::config::Config;
 use crate::error::Result;
-use crate::models::openai;
 use serde_json::Value;
 use tokenx_rs::estimate_token_count;
 
@@ -107,11 +106,14 @@ pub fn calculate_tokens_hook(data: Value, _config: &Config) -> Result<Value> {
     Ok(data)
 }
 
-/// Hook: Transform OpenAI response to Anthropic format
+/// Hook: Transform Chat Completions response JSON to Anthropic format
+/// through the lossless Value-based response renderer.
 pub fn openai_to_anthropic_hook(data: Value, _config: &Config) -> Result<Value> {
-    let openai_resp: openai::OpenAIResponse = serde_json::from_value(data.clone())?;
-    let anthropic_resp = crate::anthropic::openai_to_anthropic(openai_resp)?;
-    let result: Value = serde_json::to_value(anthropic_resp)?;
+    let result = crate::protocol::render_response_value(
+        crate::protocol::ClientApi::Messages,
+        &data,
+        None,
+    )?;
     tracing::trace!(
         "Transformed Anthropic response: {}",
         serde_json::to_string_pretty(&result).unwrap_or_default()

@@ -18,9 +18,7 @@
 //! vLLM setups) keep working untouched.
 
 use crate::config::Config;
-use crate::models::anthropic::AnthropicRequest;
 use crate::models::openai::{OpenAIRequest, ReasoningEffort};
-use crate::models::responses::ResponsesRequest;
 use crate::providers::Model;
 use serde_json::Value;
 
@@ -47,17 +45,9 @@ impl EffortRequest {
         }
     }
 
-    /// From a Responses request. `none`/`minimal` match the routing rule in
-    /// `responses_request_is_reasoning`, which treats both as "no reasoning".
-    pub fn from_responses(req: &ResponsesRequest) -> Self {
-        if let Ok(value) = serde_json::to_value(req) {
-            Self::from_responses_value(&value)
-        } else {
-            EffortRequest::Unspecified
-        }
-    }
-
-    /// Value-based variant for lossless protocol adapters.
+    /// From a Responses request JSON payload. `none`/`minimal` match the
+    /// routing rule in `raw_responses_request_is_reasoning`, which treats both
+    /// as "no reasoning".
     pub fn from_responses_value(req: &Value) -> Self {
         let Some(effort) = req
             .get("reasoning")
@@ -80,18 +70,9 @@ impl EffortRequest {
         }
     }
 
-    /// From an Anthropic request. Claude Code's `/effort`, `--effort` and
-    /// `effortLevel` all end up as `output_config.effort`; `thinking.type`
-    /// carries the on/off decision.
-    pub fn from_anthropic(req: &AnthropicRequest) -> Self {
-        if let Ok(value) = serde_json::to_value(req) {
-            Self::from_anthropic_value(&value)
-        } else {
-            EffortRequest::Unspecified
-        }
-    }
-
-    /// Value-based variant for lossless protocol adapters.
+    /// From an Anthropic request JSON payload. Claude Code's `/effort`,
+    /// `--effort` and `effortLevel` all end up as `output_config.effort`;
+    /// `thinking.type` carries the on/off decision.
     pub fn from_anthropic_value(req: &Value) -> Self {
         if let Some(effort) = req
             .get("output_config")
@@ -363,42 +344,39 @@ mod tests {
 
     #[test]
     fn anthropic_output_config_effort_is_read() {
-        let req: AnthropicRequest = serde_json::from_value(json!({
+        let req = json!({
             "model": "claude-opus-5",
             "max_tokens": 100,
             "messages": [{"role": "user", "content": "hi"}],
             "output_config": {"effort": "max"}
-        }))
-        .unwrap();
+        });
         assert_eq!(
-            EffortRequest::from_anthropic(&req),
+            EffortRequest::from_anthropic_value(&req),
             EffortRequest::Level(ReasoningEffort::Max)
         );
     }
 
     #[test]
     fn anthropic_disabled_thinking_suppresses_the_default() {
-        let req: AnthropicRequest = serde_json::from_value(json!({
+        let req = json!({
             "model": "claude-opus-5",
             "max_tokens": 100,
             "messages": [{"role": "user", "content": "hi"}],
             "thinking": {"type": "disabled"}
-        }))
-        .unwrap();
-        assert_eq!(EffortRequest::from_anthropic(&req), EffortRequest::Suppress);
+        });
+        assert_eq!(EffortRequest::from_anthropic_value(&req), EffortRequest::Suppress);
     }
 
     #[test]
     fn anthropic_adaptive_thinking_alone_leaves_the_default_in_charge() {
-        let req: AnthropicRequest = serde_json::from_value(json!({
+        let req = json!({
             "model": "claude-opus-5",
             "max_tokens": 100,
             "messages": [{"role": "user", "content": "hi"}],
             "thinking": {"type": "adaptive"}
-        }))
-        .unwrap();
+        });
         assert_eq!(
-            EffortRequest::from_anthropic(&req),
+            EffortRequest::from_anthropic_value(&req),
             EffortRequest::Unspecified
         );
     }
@@ -427,14 +405,13 @@ mod tests {
     #[test]
     fn responses_minimal_and_none_are_opt_outs() {
         for effort in ["none", "minimal"] {
-            let req: ResponsesRequest = serde_json::from_value(json!({
+            let req = json!({
                 "model": "m",
                 "input": "hi",
                 "reasoning": {"effort": effort}
-            }))
-            .unwrap();
+            });
             assert_eq!(
-                EffortRequest::from_responses(&req),
+                EffortRequest::from_responses_value(&req),
                 EffortRequest::Suppress,
                 "{effort}"
             );
@@ -443,14 +420,13 @@ mod tests {
 
     #[test]
     fn responses_high_is_a_level() {
-        let req: ResponsesRequest = serde_json::from_value(json!({
+        let req = json!({
             "model": "m",
             "input": "hi",
             "reasoning": {"effort": "high"}
-        }))
-        .unwrap();
+        });
         assert_eq!(
-            EffortRequest::from_responses(&req),
+            EffortRequest::from_responses_value(&req),
             EffortRequest::Level(ReasoningEffort::High)
         );
     }

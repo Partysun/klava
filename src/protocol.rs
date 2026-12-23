@@ -12,19 +12,19 @@
 use std::pin::Pin;
 
 use bytes::Bytes;
+
 use futures::stream::Stream;
 use serde_json::Value;
 
-use crate::anthropic::AnthropicStreamConverter;
-use crate::anthropic::transform::{anthropic_to_openai_with_options, openai_to_anthropic};
 use crate::error::{Error, Result};
-use crate::models::{anthropic, openai, responses};
-use crate::openai_stream::{openai_passthrough, openai_raw_passthrough};
+use crate::models::openai;
 use crate::providers::{Model, UpstreamProtocol};
-use crate::responses::{ResponsesStreamConverter, openai_to_responses, responses_to_openai};
-use crate::stream_converter::UniversalConverter;
 
 mod adapters;
+mod envelope;
+mod stream;
+
+pub use envelope::Envelope;
 
 /// Client-facing wire API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,92 +127,15 @@ pub fn plan_route(
     }
 }
 
-/// Lossless request envelope: parsed JSON `Value` for schema adapters plus the
-/// original bytes retained for byte-preserving paths.
-#[derive(Debug, Clone)]
-pub struct Envelope {
-    raw: Bytes,
-    value: Value,
-}
-
-impl Envelope {
-    /// Parse a JSON request body. Requires a JSON object (all three APIs use
-    /// object request bodies); unknown fields stay untouched in `value`.
-    pub fn parse(raw: Bytes) -> Result<Self> {
-        let value: Value = serde_json::from_slice(&raw)?;
-        if !value.is_object() {
-            return Err(Error::Transform(
-                "request body must be a JSON object".to_string(),
-            ));
-        }
-        Ok(Self { raw, value })
-    }
-
-    /// Wrap an already-parsed JSON object, keeping a serialized original copy.
-    pub fn from_value(value: Value) -> Result<Self> {
-        if !value.is_object() {
-            return Err(Error::Transform(
-                "request body must be a JSON object".to_string(),
-            ));
-        }
-        let raw = Bytes::from(serde_json::to_vec(&value)?);
-        Ok(Self { raw, value })
-    }
-
-    pub fn value(&self) -> &Value {
-        &self.value
-    }
-
-    pub fn into_value(self) -> Value {
-        self.value
-    }
-
-    /// Original bytes as received from the client. Only valid for the parsed
-    /// `value`; after mutating `value`, serialize it instead.
-    pub fn raw(&self) -> &Bytes {
-        &self.raw
-    }
-
-    pub fn model(&self) -> Option<&str> {
-        self.value.get("model").and_then(Value::as_str)
-    }
-
-    pub fn stream(&self) -> bool {
-        self.value
-            .get("stream")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    }
-
-    /// Replace the model id while preserving every unknown field.
-    pub fn set_model(&mut self, model: &str) {
-        if let Some(obj) = self.value.as_object_mut() {
-            obj.insert("model".to_string(), Value::String(model.to_string()));
-        }
-    }
-
-    /// Serialize the current envelope value after mutation.
-    pub fn into_bytes(self) -> Result<Bytes> {
-        Ok(Bytes::from(serde_json::to_vec(&self.value)?))
-    }
-}
-
 /// One schema adapter per client API. Hosts call this registry instead of
 /// branching on Anthropic/Responses/Chat transforms in proxy handlers.
 pub trait ProtocolAdapter: Send + Sync {
     fn api(&self) -> ClientApi;
 
-    /// Parse a lossless envelope into the typed request schema.
-    fn parse(&self, envelope: &Envelope) -> Result<ParsedRequest>;
-
     /// Lossless Value-based fallback translation into Chat Completions.
     /// Unknown fields are handled explicitly by the adapter (never silently
     /// dropped on the fallback path).
     fn normalize(&self, value: &Value, options: &NormalizeOptions)
-        -> Result<openai::OpenAIRequest>;
-
-    /// Fallback-translate a typed client request into Chat Completions.
-    fn to_chat(&self, req: ParsedRequest, options: NormalizeOptions)
         -> Result<openai::OpenAIRequest>;
 
     /// Render a lossless Chat Completions JSON response into the client API
@@ -222,13 +145,6 @@ pub trait ProtocolAdapter: Send + Sync {
         response: &Value,
         request: Option<&Value>,
     ) -> Result<Value>;
-
-    /// Render a Chat Completions upstream response into the client API shape.
-    fn render(
-        &self,
-        response: openai::OpenAIResponse,
-        responses_request: Option<&responses::ResponsesRequest>,
-    ) -> Result<Value>;
 }
 
 struct ChatAdapter;
@@ -236,26 +152,8 @@ impl ProtocolAdapter for ChatAdapter {
     fn api(&self) -> ClientApi {
         ClientApi::Chat
     }
-    fn parse(&self, envelope: &Envelope) -> Result<ParsedRequest> {
-        Ok(ParsedRequest::Chat(serde_json::from_value(
-            envelope.value().clone(),
-        )?))
-    }
     fn normalize(&self, value: &Value, _options: &NormalizeOptions) -> Result<openai::OpenAIRequest> {
         serde_json::from_value(value.clone()).map_err(Into::into)
-    }
-    fn to_chat(
-        &self,
-        req: ParsedRequest,
-        _options: NormalizeOptions,
-    ) -> Result<openai::OpenAIRequest> {
-        match req {
-            ParsedRequest::Chat(req) => Ok(req),
-            other => Err(Error::Internal(format!(
-                "chat adapter received a {} request",
-                other.api().path()
-            ))),
-        }
     }
     fn render_value(
         &self,
@@ -264,13 +162,6 @@ impl ProtocolAdapter for ChatAdapter {
     ) -> Result<Value> {
         adapters::render_chat_value(response, request)
     }
-    fn render(
-        &self,
-        response: openai::OpenAIResponse,
-        _responses_request: Option<&responses::ResponsesRequest>,
-    ) -> Result<Value> {
-        Ok(serde_json::to_value(response)?)
-    }
 }
 
 struct MessagesAdapter;
@@ -278,28 +169,8 @@ impl ProtocolAdapter for MessagesAdapter {
     fn api(&self) -> ClientApi {
         ClientApi::Messages
     }
-    fn parse(&self, envelope: &Envelope) -> Result<ParsedRequest> {
-        Ok(ParsedRequest::Messages(serde_json::from_value(
-            envelope.value().clone(),
-        )?))
-    }
     fn normalize(&self, value: &Value, options: &NormalizeOptions) -> Result<openai::OpenAIRequest> {
         adapters::messages_to_chat(value, options)
-    }
-    fn to_chat(
-        &self,
-        req: ParsedRequest,
-        options: NormalizeOptions,
-    ) -> Result<openai::OpenAIRequest> {
-        match req {
-            ParsedRequest::Messages(req) => {
-                anthropic_to_openai_with_options(req, None, None, options.cache_control)
-            }
-            other => Err(Error::Internal(format!(
-                "messages adapter received a {} request",
-                other.api().path()
-            ))),
-        }
     }
     fn render_value(
         &self,
@@ -308,13 +179,6 @@ impl ProtocolAdapter for MessagesAdapter {
     ) -> Result<Value> {
         adapters::render_messages_value(response)
     }
-    fn render(
-        &self,
-        response: openai::OpenAIResponse,
-        _responses_request: Option<&responses::ResponsesRequest>,
-    ) -> Result<Value> {
-        Ok(serde_json::to_value(openai_to_anthropic(response)?)?)
-    }
 }
 
 struct ResponsesAdapter;
@@ -322,26 +186,8 @@ impl ProtocolAdapter for ResponsesAdapter {
     fn api(&self) -> ClientApi {
         ClientApi::Responses
     }
-    fn parse(&self, envelope: &Envelope) -> Result<ParsedRequest> {
-        Ok(ParsedRequest::Responses(serde_json::from_value(
-            envelope.value().clone(),
-        )?))
-    }
     fn normalize(&self, value: &Value, _options: &NormalizeOptions) -> Result<openai::OpenAIRequest> {
         adapters::responses_to_chat(value)
-    }
-    fn to_chat(
-        &self,
-        req: ParsedRequest,
-        _options: NormalizeOptions,
-    ) -> Result<openai::OpenAIRequest> {
-        match req {
-            ParsedRequest::Responses(req) => responses_to_openai(req),
-            other => Err(Error::Internal(format!(
-                "responses adapter received a {} request",
-                other.api().path()
-            ))),
-        }
     }
     fn render_value(
         &self,
@@ -349,16 +195,6 @@ impl ProtocolAdapter for ResponsesAdapter {
         request: Option<&Value>,
     ) -> Result<Value> {
         adapters::render_responses_value(response, request)
-    }
-    fn render(
-        &self,
-        response: openai::OpenAIResponse,
-        responses_request: Option<&responses::ResponsesRequest>,
-    ) -> Result<Value> {
-        Ok(serde_json::to_value(openai_to_responses(
-            response,
-            responses_request,
-        )?)?)
     }
 }
 
@@ -392,80 +228,6 @@ pub struct NormalizeOptions {
     pub cache_control: bool,
 }
 
-/// Typed client request plus its client API identity.
-#[derive(Debug, Clone)]
-pub enum ParsedRequest {
-    Chat(openai::OpenAIRequest),
-    Messages(anthropic::AnthropicRequest),
-    Responses(responses::ResponsesRequest),
-}
-
-impl ParsedRequest {
-    /// Parse the typed schema from a lossless envelope. Fields unknown to the
-    /// typed structs remain in their `extra`/`Value` maps.
-    pub fn parse(api: ClientApi, envelope: &Envelope) -> Result<Self> {
-        adapter(api).parse(envelope)
-    }
-
-    /// Rebuild a typed request after a `RequestReceived` hook transformed the
-    /// JSON payload.
-    pub fn from_value(api: ClientApi, value: Value) -> Result<Self> {
-        Ok(match api {
-            ClientApi::Chat => Self::Chat(serde_json::from_value(value)?),
-            ClientApi::Messages => Self::Messages(serde_json::from_value(value)?),
-            ClientApi::Responses => Self::Responses(serde_json::from_value(value)?),
-        })
-    }
-
-    pub fn api(&self) -> ClientApi {
-        match self {
-            Self::Chat(_) => ClientApi::Chat,
-            Self::Messages(_) => ClientApi::Messages,
-            Self::Responses(_) => ClientApi::Responses,
-        }
-    }
-
-    pub fn model(&self) -> &str {
-        match self {
-            Self::Chat(req) => &req.model,
-            Self::Messages(req) => &req.model,
-            Self::Responses(req) => &req.model,
-        }
-    }
-
-    pub fn stream(&self) -> bool {
-        match self {
-            Self::Chat(req) => req.stream.unwrap_or(false),
-            Self::Messages(req) => req.stream.unwrap_or(false),
-            Self::Responses(req) => req.stream.unwrap_or(false),
-        }
-    }
-
-    pub fn to_value(&self) -> Result<Value> {
-        Ok(match self {
-            Self::Chat(req) => serde_json::to_value(req)?,
-            Self::Messages(req) => serde_json::to_value(req)?,
-            Self::Responses(req) => serde_json::to_value(req)?,
-        })
-    }
-
-    /// Fallback translation into the Chat Completions schema used upstream.
-    pub fn to_chat(self, options: NormalizeOptions) -> Result<openai::OpenAIRequest> {
-        let api = self.api();
-        adapter(api).to_chat(self, options)
-    }
-}
-
-/// Convert a Chat Completions upstream response into the client API's shape.
-/// Callers restoring the client-facing model id/hooks remain host concerns.
-pub fn render_response(
-    api: ClientApi,
-    response: openai::OpenAIResponse,
-    responses_request: Option<&responses::ResponsesRequest>,
-) -> Result<Value> {
-    adapter(api).render(response, responses_request)
-}
-
 /// Render a lossless Chat Completions JSON response into the client API shape.
 pub fn render_response_value(
     api: ClientApi,
@@ -492,16 +254,9 @@ where
     S: Stream<Item = Result<Bytes>> + Unpin + Send + 'static,
 {
     match api {
-        ClientApi::Chat => Box::pin(openai_passthrough(stream)),
-        ClientApi::Messages => {
-            Box::pin(UniversalConverter::new(AnthropicStreamConverter::new()).convert(stream))
-        }
-        ClientApi::Responses => {
-            let response_id = format!("resp_{}", uuid::Uuid::new_v4().as_simple());
-            let item_id = format!("msg_{}", uuid::Uuid::new_v4().as_simple());
-            let converter = ResponsesStreamConverter::new(response_id, item_id, ctx.model);
-            Box::pin(UniversalConverter::new(converter).convert(stream))
-        }
+        ClientApi::Chat => Box::pin(stream::chat_raw_stream(stream)),
+        ClientApi::Messages => Box::pin(stream::messages_stream(stream)),
+        ClientApi::Responses => Box::pin(stream::responses_stream(stream, ctx.model)),
     }
 }
 
@@ -510,7 +265,7 @@ pub fn raw_chat_stream<S>(stream: S) -> impl Stream<Item = Result<Bytes>> + 'sta
 where
     S: Stream<Item = Result<Bytes>> + Unpin + 'static,
 {
-    openai_raw_passthrough(stream)
+    stream::chat_raw_stream(stream)
 }
 
 #[cfg(test)]
@@ -591,35 +346,39 @@ mod tests {
     }
 
     #[test]
-    fn schema_adapters_preserve_future_fields_and_explicit_failures() {
+    fn schema_adapters_normalize_values_and_fail_explicitly() {
         assert_eq!(adapter(ClientApi::Chat).api(), ClientApi::Chat);
         assert_eq!(adapter(ClientApi::Messages).api(), ClientApi::Messages);
         assert_eq!(adapter(ClientApi::Responses).api(), ClientApi::Responses);
-        let env = Envelope::from_value(json!({
+        let value = json!({
             "model":"m",
             "max_tokens":100,
             "messages":[{"role":"user","content":"hi"}],
-            "metadata":{"user":"u"},
-            "future_knob":true
-        }))
-        .unwrap();
-        let parsed = ParsedRequest::parse(ClientApi::Messages, &env).unwrap();
-        assert_eq!(parsed.model(), "m");
-        // Unknown future fields survive the typed adapter round trip.
-        assert_eq!(parsed.to_value().unwrap()["future_knob"], true);
-        let chat = parsed.to_chat(NormalizeOptions::default()).unwrap();
+            "metadata":{"user":"u"}
+        });
+        let chat = normalize_request(ClientApi::Messages, &value, &NormalizeOptions::default())
+            .unwrap();
         assert_eq!(chat.messages.len(), 1);
         assert_eq!(chat.extra["metadata"]["user"], "u");
 
+        // Unknown future fields fail explicitly instead of being silently dropped.
+        let mut unknown = value.clone();
+        unknown["future_knob"] = json!(true);
+        let err = normalize_request(
+            ClientApi::Messages,
+            &unknown,
+            &NormalizeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("future_knob"));
+
         // Unsupported stateful Responses controls fail explicitly instead of being dropped.
-        let env = Envelope::from_value(json!({
-            "model":"m",
-            "background":true,
-            "input":"hi"
-        }))
-        .unwrap();
-        let parsed = ParsedRequest::parse(ClientApi::Responses, &env).unwrap();
-        let err = parsed.to_chat(NormalizeOptions::default()).unwrap_err();
+        let err = normalize_request(
+            ClientApi::Responses,
+            &json!({"model":"m","background":true,"input":"hi"}),
+            &NormalizeOptions::default(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("unsupported_feature"));
     }
 }

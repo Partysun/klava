@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::hooks::{HookChain, HookStage};
 use crate::models::openai;
 use crate::protocol::{
-    self, ClientApi, Envelope, NormalizeOptions, ParsedRequest, RouteMode, StreamContext,
+    self, ClientApi, Envelope, NormalizeOptions, RouteMode, StreamContext,
 };
 use crate::search;
 use axum::{
@@ -504,10 +504,11 @@ pub async fn proxy_openai(
         }
     }
 
-    let parsed = ParsedRequest::parse(ClientApi::Chat, &envelope)?;
-    let ParsedRequest::Chat(openai_req) = parsed else {
-        return Err(Error::Internal("chat protocol adapter mismatch".into()));
-    };
+    let openai_req = protocol::normalize_request(
+        ClientApi::Chat,
+        envelope.value(),
+        &NormalizeOptions::default(),
+    )?;
     tracing::debug!(
         "Detected OpenAI format request for model: {}",
         openai_req.model
@@ -1508,8 +1509,8 @@ async fn handle_non_streaming_responses(
 /// - Parses Responses API request format
 /// - Transforms to OpenAI chat completions format
 /// - Sends to upstream as OpenAI
-/// - For streaming: converts OpenAI SSE chunks to Responses API SSE events
-///   using ResponsesStreamConverter via UniversalConverter
+/// - For streaming: converts Chat Completions SSE chunks to Responses API SSE
+///   events through the unified protocol stream adapter pipeline
 pub async fn proxy_responses(
     Extension(config): Extension<Arc<Config>>,
     Extension(client): Extension<Client>,

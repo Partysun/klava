@@ -193,7 +193,7 @@ async fn cli_raw_sse_passthrough_matches_shared_fixtures() {
             Ok(Bytes::copy_from_slice(&bytes[split..])),
         ];
         let upstream = stream::iter(chunks);
-        let converted = crate::openai_stream::openai_raw_passthrough(upstream);
+        let converted = crate::protocol::raw_chat_stream(upstream);
         futures::pin_mut!(converted);
         let mut out = Vec::new();
         while let Some(next) = converted.next().await {

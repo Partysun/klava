@@ -231,7 +231,8 @@ pub struct Function {
     pub parameters: Value,
 }
 
-/// OpenAI API response
+/// OpenAI API response (legacy typed tests only; production uses `Value`).
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAIResponse {
     pub id: String,
@@ -244,6 +245,7 @@ pub struct OpenAIResponse {
     pub system_fingerprint: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Choice {
     pub index: usize,
@@ -252,6 +254,7 @@ pub struct Choice {
     pub finish_reason: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChoiceMessage {
     pub role: String,
@@ -308,7 +311,8 @@ fn default_tokens() -> u32 {
     0
 }
 
-/// Streaming chunk structure
+/// Streaming chunk structure (legacy typed tests only; production streams `Value`).
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StreamChunk {
     pub id: String,
@@ -320,6 +324,7 @@ pub struct StreamChunk {
     pub usage: Option<Usage>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StreamChoice {
     pub index: usize,
@@ -330,6 +335,7 @@ pub struct StreamChoice {
     pub logprobs: Option<serde_json::Value>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Delta {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,6 +349,7 @@ pub struct Delta {
     pub reasoning: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct DeltaToolCall {
     pub index: usize,
@@ -355,6 +362,7 @@ pub struct DeltaToolCall {
     pub function: Option<DeltaFunctionCall>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct DeltaFunctionCall {
     #[serde(skip_serializing_if = "Option::is_none")]

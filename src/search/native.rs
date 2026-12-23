@@ -13,7 +13,6 @@
 //! shape: `server_tool_use` + `web_search_tool_result` + the answer text, so
 //! the search is counted and its sources surface as citations.
 
-use crate::models::anthropic;
 use crate::search::wire::{SearchOutcome, Source};
 use serde_json::{Value, json};
 
@@ -32,13 +31,6 @@ const QUERY_PREFIX: &str = "Perform a web search for the query: ";
 /// `web_search*` *server* tool together with a `tool_choice` that forces that
 /// tool. Returns `None` for every other request, so ordinary conversations are
 /// unaffected.
-pub fn detect(req: &anthropic::AnthropicRequest) -> Option<String> {
-    serde_json::to_value(req)
-        .ok()
-        .and_then(|value| detect_value(&value))
-}
-
-/// Lossless Value-based detection for the protocol adapter path.
 pub fn detect_value(req: &Value) -> Option<String> {
     let has_server_tool = req
         .get("tools")
@@ -297,8 +289,8 @@ fn web_search_result(source: &Source) -> Value {
 mod tests {
     use super::*;
 
-    fn nested_request() -> anthropic::AnthropicRequest {
-        serde_json::from_value(json!({
+    fn nested_request() -> Value {
+        json!({
             "model": "claude-opus-5",
             "max_tokens": 4096,
             "messages": [{
@@ -307,48 +299,45 @@ mod tests {
             }],
             "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}],
             "tool_choice": {"type": "tool", "name": "web_search"}
-        }))
-        .unwrap()
+        })
     }
 
     #[test]
     fn detects_native_sub_request_and_extracts_query() {
-        let q = detect(&nested_request());
+        let q = detect_value(&nested_request());
         assert_eq!(q.as_deref(), Some("latest rust release"));
     }
 
     #[test]
     fn falls_back_to_whole_user_turn_without_prefix() {
         let mut req = nested_request();
-        req.messages[0].content =
-            anthropic::MessageContent::Text("latest rust release".to_string());
-        let q = detect(&req);
+        req["messages"][0]["content"] = json!("latest rust release");
+        let q = detect_value(&req);
         assert_eq!(q.as_deref(), Some("latest rust release"));
     }
 
     #[test]
     fn ignores_requests_without_forced_tool_choice() {
         let mut req = nested_request();
-        req.extra["tool_choice"] = json!({"type": "auto"});
-        assert_eq!(detect(&req), None);
+        req["tool_choice"] = json!({"type": "auto"});
+        assert_eq!(detect_value(&req), None);
     }
 
     #[test]
     fn ignores_requests_without_server_tool() {
         let mut req = nested_request();
-        req.tools = None;
-        assert_eq!(detect(&req), None);
+        req.as_object_mut().unwrap().remove("tools");
+        assert_eq!(detect_value(&req), None);
     }
 
     #[test]
     fn ignores_ordinary_conversations() {
-        let req: anthropic::AnthropicRequest = serde_json::from_value(json!({
+        let req = json!({
             "model": "claude-opus-5",
             "max_tokens": 4096,
             "messages": [{"role": "user", "content": "hello"}]
-        }))
-        .unwrap();
-        assert_eq!(detect(&req), None);
+        });
+        assert_eq!(detect_value(&req), None);
     }
 
     #[test]
