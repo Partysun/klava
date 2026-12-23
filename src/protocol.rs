@@ -215,6 +215,14 @@ pub trait ProtocolAdapter: Send + Sync {
     fn to_chat(&self, req: ParsedRequest, options: NormalizeOptions)
         -> Result<openai::OpenAIRequest>;
 
+    /// Render a lossless Chat Completions JSON response into the client API
+    /// shape, preserving provider extras where the target schema allows.
+    fn render_value(
+        &self,
+        response: &Value,
+        request: Option<&Value>,
+    ) -> Result<Value>;
+
     /// Render a Chat Completions upstream response into the client API shape.
     fn render(
         &self,
@@ -248,6 +256,13 @@ impl ProtocolAdapter for ChatAdapter {
                 other.api().path()
             ))),
         }
+    }
+    fn render_value(
+        &self,
+        response: &Value,
+        request: Option<&Value>,
+    ) -> Result<Value> {
+        adapters::render_chat_value(response, request)
     }
     fn render(
         &self,
@@ -286,6 +301,13 @@ impl ProtocolAdapter for MessagesAdapter {
             ))),
         }
     }
+    fn render_value(
+        &self,
+        response: &Value,
+        _request: Option<&Value>,
+    ) -> Result<Value> {
+        adapters::render_messages_value(response)
+    }
     fn render(
         &self,
         response: openai::OpenAIResponse,
@@ -320,6 +342,13 @@ impl ProtocolAdapter for ResponsesAdapter {
                 other.api().path()
             ))),
         }
+    }
+    fn render_value(
+        &self,
+        response: &Value,
+        request: Option<&Value>,
+    ) -> Result<Value> {
+        adapters::render_responses_value(response, request)
     }
     fn render(
         &self,
@@ -435,6 +464,15 @@ pub fn render_response(
     responses_request: Option<&responses::ResponsesRequest>,
 ) -> Result<Value> {
     adapter(api).render(response, responses_request)
+}
+
+/// Render a lossless Chat Completions JSON response into the client API shape.
+pub fn render_response_value(
+    api: ClientApi,
+    response: &Value,
+    request: Option<&Value>,
+) -> Result<Value> {
+    adapter(api).render_value(response, request)
 }
 
 /// Context needed when adapting a Chat Completions SSE stream to a client API.

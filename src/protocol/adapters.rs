@@ -10,8 +10,10 @@ use serde_json::{Map, Value, json};
 use super::NormalizeOptions;
 use crate::error::{Error, Result};
 use crate::models::openai;
-use crate::utils::clean_schema;
-use crate::utils::anthropic_to_openai_id;
+use crate::utils::{
+    anthropic_to_openai_id, clean_schema, openai_to_anthropic_id, openai_to_call_id,
+    openai_to_tool_id,
+};
 
 fn object<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>> {
     v.as_object()
@@ -806,6 +808,459 @@ pub(super) fn responses_to_chat(value: &Value) -> Result<openai::OpenAIRequest> 
     serde_json::from_value(Value::Object(root)).map_err(Into::into)
 }
 
+
+// ---------------------------------------------------------------------------
+// Value-based response renderers: Chat completion JSON -> client API shape.
+// ---------------------------------------------------------------------------
+
+fn map_finish_reason_to_stop_reason(reason: &str) -> &'static str {
+    match reason {
+        "tool_calls" => "tool_use",
+        "stop" => "end_turn",
+        "length" => "max_tokens",
+        "content_filter" => "refusal",
+        _ => "end_turn",
+    }
+}
+
+fn token_field(v: Option<&Value>) -> u64 {
+    v.and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn copy_detail_extras(
+    out: &mut Map<String, Value>,
+    details: &Map<String, Value>,
+    known: &[&str],
+) {
+    for (key, value) in details {
+        if !known.contains(&key.as_str()) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Chat client passthrough: the upstream response is already in client shape.
+pub(super) fn render_chat_value(value: &Value, _request: Option<&Value>) -> Result<Value> {
+    Ok(value.clone())
+}
+
+/// Render a Chat Completions JSON response into the Anthropic Messages shape.
+pub(super) fn render_messages_value(value: &Value) -> Result<Value> {
+    let obj = object(value, "Chat completion")?;
+    let choice = obj
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Transform("No choices in response".to_string()))?;
+    let message = choice
+        .get("message")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Transform("No message in response choice".to_string()))?;
+
+    let mut content = Vec::new();
+    if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str)
+        && !reasoning.is_empty()
+    {
+        content.push(json!({ "type": "thinking", "thinking": reasoning }));
+    }
+    match message.get("content") {
+        Some(Value::String(text)) if !text.is_empty() => {
+            content.push(json!({ "type": "text", "text": text }));
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    content.push(json!({ "type": "text", "text": text }));
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in tool_calls {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Transform("Chat tool call is missing `id`".to_string()))?;
+            let function = call
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    Error::Transform("Chat tool call is missing `function`".to_string())
+                })?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::Transform("Chat tool call is missing `function.name`".to_string())
+                })?;
+            let arguments = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let input: Value =
+                serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+            content.push(json!({
+                "type": "tool_use",
+                "id": openai_to_tool_id(id),
+                "name": name,
+                "input": input,
+            }));
+        }
+    }
+    // Anthropic rejects an empty `content` array on successful responses.
+    if content.is_empty() {
+        content.push(json!({ "type": "text", "text": "" }));
+    }
+
+    let stop_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(map_finish_reason_to_stop_reason)
+        .unwrap_or("end_turn");
+    let stop_details = if stop_reason == "refusal" {
+        json!({ "type": "refusal", "category": Value::Null, "explanation": Value::Null })
+    } else {
+        Value::Null
+    };
+
+    let usage = obj.get("usage").and_then(Value::as_object);
+    let input_tokens = token_field(usage.and_then(|u| u.get("prompt_tokens"))) as u32;
+    let output_tokens = token_field(usage.and_then(|u| u.get("completion_tokens"))) as u32;
+    let mut usage_out = Map::new();
+    usage_out.insert("input_tokens".into(), json!(input_tokens));
+    usage_out.insert("output_tokens".into(), json!(output_tokens));
+    if let Some(details) = usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(Value::as_object)
+    {
+        let mut out = Map::new();
+        out.insert(
+            "cache_read_input_tokens".into(),
+            json!(token_field(details.get("cached_tokens")) as u32),
+        );
+        out.insert(
+            "cache_creation_input_tokens".into(),
+            json!(token_field(details.get("cache_write_tokens")) as u32),
+        );
+        copy_detail_extras(&mut out, details, &["cached_tokens", "cache_write_tokens"]);
+        usage_out.insert("input_tokens_details".into(), Value::Object(out));
+    }
+    if let Some(details) = usage
+        .and_then(|u| u.get("completion_tokens_details"))
+        .and_then(Value::as_object)
+    {
+        let mut out = Map::new();
+        out.insert(
+            "thinking_tokens".into(),
+            json!(token_field(details.get("reasoning_tokens")) as u32),
+        );
+        copy_detail_extras(&mut out, details, &["reasoning_tokens"]);
+        usage_out.insert("output_tokens_details".into(), Value::Object(out));
+    }
+    if let Some(u) = usage {
+        for (key, value) in u {
+            if !matches!(
+                key.as_str(),
+                "prompt_tokens"
+                    | "completion_tokens"
+                    | "total_tokens"
+                    | "prompt_tokens_details"
+                    | "completion_tokens_details"
+            ) && !matches!(
+                key.as_str(),
+                "input_tokens"
+                    | "output_tokens"
+                    | "input_tokens_details"
+                    | "output_tokens_details"
+            ) {
+                usage_out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(json!({
+        "id": openai_to_anthropic_id(id),
+        "type": "message",
+        "role": "assistant",
+        "content": content,
+        "model": model,
+        "stop_reason": stop_reason,
+        "stop_sequence": Value::Null,
+        "stop_details": stop_details,
+        "usage": Value::Object(usage_out),
+    }))
+}
+
+/// Render a Chat Completions JSON response into the OpenAI Responses shape,
+/// echoing request parameters from the original lossless request Value.
+pub(super) fn render_responses_value(
+    value: &Value,
+    request: Option<&Value>,
+) -> Result<Value> {
+    let obj = object(value, "Chat completion")?;
+    let choice = obj
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Transform("No choices in response".to_string()))?;
+    let message = choice
+        .get("message")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Transform("No message in response choice".to_string()))?;
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("assistant");
+
+    let mut output_items = Vec::new();
+    if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str)
+        && !reasoning.is_empty()
+    {
+        output_items.push(json!({
+            "id": format!("rs_{}", uuid::Uuid::new_v4().as_simple()),
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{ "type": "summary_text", "text": reasoning }],
+            "encrypted_content": reasoning,
+        }));
+    }
+
+    let content_text = match message.get("content") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(parts)) => {
+            let mut joined = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(text);
+                }
+            }
+            Some(joined)
+        }
+        _ => None,
+    };
+    if let Some(text) = content_text {
+        output_items.push(json!({
+            "id": format!("msg_{}", uuid::Uuid::new_v4()),
+            "type": "message",
+            "status": "completed",
+            "role": role,
+            "content": [{
+                "type": "output_text",
+                "text": text,
+                "annotations": [],
+                "logprobs": [],
+            }],
+        }));
+    }
+
+    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in tool_calls {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Transform("Chat tool call is missing `id`".to_string()))?;
+            let function = call
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    Error::Transform("Chat tool call is missing `function`".to_string())
+                })?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::Transform("Chat tool call is missing `function.name`".to_string())
+                })?;
+            let raw_args = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args: Value =
+                serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+            let arguments = serde_json::to_string(&args)?;
+            let call_id = openai_to_call_id(id);
+            output_items.push(json!({
+                "id": call_id,
+                "type": "function_call",
+                "status": "completed",
+                "role": role,
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            }));
+        }
+    }
+
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Transform("Chat completion is missing `id`".to_string()))?;
+    let id = if id.starts_with("resp_") {
+        id.to_string()
+    } else {
+        format!("resp_{id}")
+    };
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let req = request.and_then(Value::as_object);
+    let tools = req
+        .and_then(|r| r.get("tools"))
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let tool_choice = req
+        .and_then(|r| r.get("tool_choice"))
+        .cloned()
+        .unwrap_or_else(|| json!("auto"));
+    let truncation = req
+        .and_then(|r| r.get("truncation"))
+        .and_then(Value::as_str)
+        .unwrap_or("disabled");
+    let parallel_tool_calls = req
+        .and_then(|r| r.get("parallel_tool_calls"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let temperature = req
+        .and_then(|r| r.get("temperature"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    let top_p = req
+        .and_then(|r| r.get("top_p"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    let max_output_tokens = req
+        .and_then(|r| r.get("max_output_tokens"))
+        .and_then(Value::as_i64)
+        .map(|v| v as i32);
+    let instructions = req
+        .and_then(|r| r.get("instructions"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let previous_response_id = req
+        .and_then(|r| r.get("previous_response_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let store = req
+        .and_then(|r| r.get("store"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let metadata = req
+        .and_then(|r| r.get("metadata"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let service_tier = req
+        .and_then(|r| r.get("service_tier"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+
+    let now = chrono::Utc::now().timestamp();
+    let usage = obj.get("usage").and_then(Value::as_object);
+    let input_tokens = token_field(usage.and_then(|u| u.get("prompt_tokens"))) as i32;
+    let output_tokens = token_field(usage.and_then(|u| u.get("completion_tokens"))) as i32;
+    let total_tokens = token_field(usage.and_then(|u| u.get("total_tokens"))) as i32;
+    let prompt_details = usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(Value::as_object);
+    let completion_details = usage
+        .and_then(|u| u.get("completion_tokens_details"))
+        .and_then(Value::as_object);
+    let mut input_details = Map::new();
+    input_details.insert(
+        "cached_tokens".into(),
+        json!(token_field(prompt_details.and_then(|d| d.get("cached_tokens"))) as i32),
+    );
+    if let Some(details) = prompt_details {
+        copy_detail_extras(&mut input_details, details, &["cached_tokens"]);
+    }
+    let mut output_details = Map::new();
+    output_details.insert(
+        "reasoning_tokens".into(),
+        json!(token_field(completion_details.and_then(|d| d.get("reasoning_tokens"))) as i32),
+    );
+    if let Some(details) = completion_details {
+        copy_detail_extras(&mut output_details, details, &["reasoning_tokens"]);
+    }
+    let mut usage_out = Map::new();
+    usage_out.insert("input_tokens".into(), json!(input_tokens));
+    usage_out.insert("output_tokens".into(), json!(output_tokens));
+    usage_out.insert("total_tokens".into(), json!(total_tokens));
+    usage_out.insert("input_tokens_details".into(), Value::Object(input_details));
+    usage_out.insert("output_tokens_details".into(), Value::Object(output_details));
+    if let Some(u) = usage {
+        for (key, value) in u {
+            if !matches!(
+                key.as_str(),
+                "prompt_tokens"
+                    | "completion_tokens"
+                    | "total_tokens"
+                    | "prompt_tokens_details"
+                    | "completion_tokens_details"
+            ) && !matches!(
+                key.as_str(),
+                "input_tokens"
+                    | "output_tokens"
+                    | "input_tokens_details"
+                    | "output_tokens_details"
+            ) {
+                usage_out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    Ok(json!({
+        "id": id,
+        "object": "response",
+        "created_at": now,
+        "completed_at": now,
+        "status": "completed",
+        "incomplete_details": Value::Null,
+        "model": model,
+        "previous_response_id": previous_response_id,
+        "instructions": instructions,
+        "output": output_items,
+        "error": Value::Null,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "truncation": truncation,
+        "parallel_tool_calls": parallel_tool_calls,
+        "text": { "format": { "type": "text" } },
+        "top_p": top_p,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "top_logprobs": 0,
+        "temperature": temperature,
+        "reasoning": Value::Null,
+        "usage": Value::Object(usage_out),
+        "max_output_tokens": max_output_tokens,
+        "max_tool_calls": Value::Null,
+        "store": store,
+        "background": false,
+        "service_tier": service_tier,
+        "metadata": metadata,
+        "safety_identifier": Value::Null,
+        "prompt_cache_key": Value::Null,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,5 +1414,194 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("unsupported_feature") && err.contains("future_knob"), "{err}");
+    }
+
+    fn legacy_anthropic_response(response: &Value) -> Value {
+        let typed: openai::OpenAIResponse = serde_json::from_value(response.clone()).unwrap();
+        serde_json::to_value(crate::anthropic::transform::openai_to_anthropic(typed).unwrap())
+            .unwrap()
+    }
+
+    fn legacy_responses_response(response: &Value, request: Option<&Value>) -> Value {
+        let typed: openai::OpenAIResponse = serde_json::from_value(response.clone()).unwrap();
+        let req: Option<crate::models::responses::ResponsesRequest> = request
+            .map(|value| serde_json::from_value(value.clone()).unwrap());
+        serde_json::to_value(crate::responses::openai_to_responses(typed, req.as_ref()).unwrap())
+            .unwrap()
+    }
+
+    fn normalize_responses_volatile(mut value: Value) -> Value {
+        value["created_at"] = json!(0);
+        value["completed_at"] = json!(0);
+        if let Some(output) = value["output"].as_array_mut() {
+            for item in output {
+                if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                    item["id"] = json!("rs_test");
+                } else if item.get("type").and_then(Value::as_str) == Some("message") {
+                    item["id"] = json!("msg_test");
+                }
+            }
+        }
+        value
+    }
+
+    fn parity_response_fixture() -> Value {
+        json!({
+            "id": "chatcmpl-abc123",
+            "object": "chat.completion",
+            "created": 42,
+            "model": "zai-org/GLM-4.7",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "The answer",
+                    "reasoning_content": "Let me think...",
+                    "tool_calls": [{
+                        "id": "chatcmpl-tool-b8ce01f013736044",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 40},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+                "cost": "0.001",
+                "future_counter": 3
+            }
+        })
+    }
+
+    #[test]
+    fn messages_response_renderer_matches_typed_reference() {
+        let response = parity_response_fixture();
+        let old = legacy_anthropic_response(&response);
+        let new = render_messages_value(&response).unwrap();
+        assert_eq!(old, new);
+        assert_eq!(new["id"], "msg_abc123");
+        assert_eq!(new["content"][0]["type"], "thinking");
+        assert_eq!(new["content"][1]["type"], "text");
+        assert_eq!(new["content"][2]["type"], "tool_use");
+        assert_eq!(new["content"][2]["id"], "toolu_b8ce01f013736044");
+        assert_eq!(new["stop_reason"], "tool_use");
+        assert_eq!(new["usage"]["cost"], "0.001");
+        assert_eq!(new["usage"]["future_counter"], 3);
+
+        let refusal = json!({
+            "id": "chatcmpl-ref",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null},
+                "finish_reason": "content_filter"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}
+        });
+        assert_eq!(
+            legacy_anthropic_response(&refusal),
+            render_messages_value(&refusal).unwrap()
+        );
+        let rendered = render_messages_value(&refusal).unwrap();
+        assert_eq!(rendered["stop_reason"], "refusal");
+        assert_eq!(rendered["stop_details"]["type"], "refusal");
+    }
+
+    fn parity_responses_request() -> Value {
+        json!({
+            "model": "gpt-4",
+            "input": "Hi",
+            "instructions": "Be nice",
+            "max_output_tokens": 256,
+            "temperature": 0.3,
+            "top_p": 0.9,
+            "truncation": "auto",
+            "tools": [{
+                "type": "function",
+                "name": "get_weather",
+                "description": "Gets weather",
+                "strict": false,
+                "parameters": {"type": "object", "properties": {}}
+            }],
+            "tool_choice": {"type": "function", "name": "get_weather"},
+            "parallel_tool_calls": false,
+            "store": true,
+            "metadata": {"session": "abc"},
+            "previous_response_id": "resp_prev",
+            "service_tier": "flexible"
+        })
+    }
+
+    #[test]
+    fn responses_response_renderer_matches_typed_reference() {
+        let mut response = parity_response_fixture();
+        response["id"] = json!("resp_orig");
+        let request = parity_responses_request();
+        let old = normalize_responses_volatile(legacy_responses_response(
+            &response,
+            Some(&request),
+        ));
+        let new = normalize_responses_volatile(
+            render_responses_value(&response, Some(&request)).unwrap(),
+        );
+        assert_eq!(old, new);
+        assert_eq!(new["id"], "resp_orig");
+        assert_eq!(new["output"][0]["type"], "reasoning");
+        assert_eq!(new["output"][1]["type"], "message");
+        assert_eq!(new["output"][2]["type"], "function_call");
+        assert_eq!(new["output"][2]["call_id"], "call_b8ce01f013736044");
+
+        // Request-less conversion still carries the defaults.
+        let old_defaults =
+            normalize_responses_volatile(legacy_responses_response(&response, None));
+        let new_defaults =
+            normalize_responses_volatile(render_responses_value(&response, None).unwrap());
+        assert_eq!(old_defaults, new_defaults);
+    }
+
+    #[test]
+    fn value_response_renderers_preserve_unknown_usage_and_echo_fields() {
+        let mut response = parity_response_fixture();
+        response["usage"]["prompt_tokens_details"]["future_input_detail"] = json!(5);
+        response["usage"]["completion_tokens_details"]["future_output_detail"] = json!(6);
+        let messages = render_messages_value(&response).unwrap();
+        assert_eq!(
+            messages["usage"]["input_tokens_details"]["future_input_detail"],
+            json!(5)
+        );
+        assert_eq!(
+            messages["usage"]["output_tokens_details"]["future_output_detail"],
+            json!(6)
+        );
+
+        let response_value = render_responses_value(&response, None).unwrap();
+        assert_eq!(
+            response_value["usage"]["input_tokens_details"]["future_input_detail"],
+            json!(5)
+        );
+        assert_eq!(
+            response_value["usage"]["output_tokens_details"]["future_output_detail"],
+            json!(6)
+        );
+
+        let request = json!({
+            "model": "gpt-4",
+            "input": "hi",
+            "tools": [{
+                "type": "function",
+                "name": "get_weather",
+                "parameters": {"type": "object"},
+                "future_tool_field": true
+            }],
+            "future_echo": "kept"
+        });
+        let rendered = render_responses_value(&response, Some(&request)).unwrap();
+        assert_eq!(rendered["tools"][0]["future_tool_field"], json!(true));
     }
 }

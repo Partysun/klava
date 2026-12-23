@@ -392,7 +392,6 @@ pub async fn proxy_anthropic(
                 openai_req,
                 &route,
                 ClientApi::Messages,
-                None,
                 session_id.as_deref(),
             )
             .await;
@@ -590,7 +589,6 @@ pub async fn proxy_openai(
                 openai_req,
                 &route,
                 ClientApi::Chat,
-                None,
                 session_id.as_deref(),
             )
             .await;
@@ -915,7 +913,6 @@ async fn proxy_streaming_search(
     mut openai_req: openai::OpenAIRequest,
     route: &ModelRoute,
     format: ClientApi,
-    responses_req: Option<&crate::models::responses::ResponsesRequest>,
     session_id: Option<&str>,
 ) -> Result<Response> {
     search::inject_tool(&mut openai_req);
@@ -948,7 +945,6 @@ async fn proxy_streaming_search(
 
     let converted: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>> =
         protocol::convert_chat_stream(format, StreamContext { model }, stream);
-    let _ = responses_req;
     Ok(build_sse_response(converted))
 }
 
@@ -1106,7 +1102,7 @@ async fn proxy_with_search(
     route: &ModelRoute,
     format: ClientApi,
     client_streaming: bool,
-    responses_req: Option<&crate::models::responses::ResponsesRequest>,
+    request_value: Option<&Value>,
     session_id: Option<&str>,
 ) -> Result<Response> {
     search::inject_tool(&mut openai_req);
@@ -1136,7 +1132,7 @@ async fn proxy_with_search(
                 route.restore(value),
                 format,
                 client_streaming,
-                responses_req,
+                request_value,
                 hook_chain,
                 config,
             );
@@ -1161,7 +1157,7 @@ async fn proxy_with_search(
                 route.restore(strip_search_call(value)),
                 format,
                 client_streaming,
-                responses_req,
+                request_value,
                 hook_chain,
                 config,
             );
@@ -1224,7 +1220,7 @@ async fn proxy_with_search(
                 route.restore(strip_search_call(value)),
                 format,
                 client_streaming,
-                responses_req,
+                request_value,
                 hook_chain,
                 config,
             );
@@ -1303,7 +1299,7 @@ fn render_final(
     value: Value,
     format: ClientApi,
     client_streaming: bool,
-    responses_req: Option<&crate::models::responses::ResponsesRequest>,
+    request: Option<&Value>,
     hook_chain: &HookChain,
     config: &Config,
 ) -> Result<Response> {
@@ -1324,16 +1320,9 @@ fn render_final(
 
     let body = match format {
         ClientApi::Chat => value,
-        ClientApi::Messages => protocol::render_response(
-            ClientApi::Messages,
-            serde_json::from_value(value.clone())?,
-            None,
-        )?,
-        ClientApi::Responses => protocol::render_response(
-            ClientApi::Responses,
-            serde_json::from_value(value)?,
-            responses_req,
-        )?,
+        ClientApi::Messages | ClientApi::Responses => {
+            protocol::render_response_value(format, &value, request)?
+        }
     };
     let body = hook_chain.execute(HookStage::BeforeResponse, body, config)?;
     Ok(Json(body).into_response())
@@ -1436,10 +1425,10 @@ async fn handle_non_streaming_anthropic(
     config: &Config,
     route: &ModelRoute,
 ) -> Result<Response> {
-    let openai_resp: openai::OpenAIResponse = response.json().await?;
-    let data: Value = route.restore(protocol::render_response(
+    let upstream: Value = response.json().await?;
+    let data: Value = route.restore(protocol::render_response_value(
         ClientApi::Messages,
-        openai_resp,
+        &upstream,
         None,
     )?);
     let resp = hook_chain.execute(HookStage::BeforeResponse, data, config)?;
@@ -1503,13 +1492,13 @@ async fn handle_non_streaming_responses(
     hook_chain: &HookChain,
     config: &Config,
     route: &ModelRoute,
-    req: Option<crate::models::responses::ResponsesRequest>,
+    request: Option<&Value>,
 ) -> Result<Response> {
-    let openai_resp: openai::OpenAIResponse = response.json().await?;
-    let data: Value = route.restore(protocol::render_response(
+    let upstream: Value = response.json().await?;
+    let data: Value = route.restore(protocol::render_response_value(
         ClientApi::Responses,
-        openai_resp,
-        req.as_ref(),
+        &upstream,
+        request,
     )?);
     let resp = hook_chain.execute(HookStage::BeforeResponse, data, config)?;
     Ok(Json(resp).into_response())
@@ -1610,10 +1599,6 @@ pub async fn proxy_responses(
         )
         .await;
     }
-    // Typed echo request is still used by the response renderer for now;
-    // translation itself above is fully Value-based.
-    let responses_req: crate::models::responses::ResponsesRequest =
-        serde_json::from_value(request_value)?;
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
 
@@ -1659,7 +1644,6 @@ pub async fn proxy_responses(
                 openai_req,
                 &route,
                 ClientApi::Responses,
-                Some(&responses_req),
                 session_id.as_deref(),
             )
             .await;
@@ -1672,7 +1656,7 @@ pub async fn proxy_responses(
             &route,
             ClientApi::Responses,
             is_streaming,
-            Some(&responses_req),
+            Some(&request_value),
             session_id.as_deref(),
         )
         .await;
@@ -1700,8 +1684,14 @@ pub async fn proxy_responses(
         };
         handle_streaming_responses(response, model).await?
     } else {
-        handle_non_streaming_responses(response, &hook_chain, &config, &route, Some(responses_req))
-            .await?
+        handle_non_streaming_responses(
+            response,
+            &hook_chain,
+            &config,
+            &route,
+            Some(&request_value),
+        )
+        .await?
     };
 
     Ok(response)
