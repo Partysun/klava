@@ -50,7 +50,20 @@ impl EffortRequest {
     /// From a Responses request. `none`/`minimal` match the routing rule in
     /// `responses_request_is_reasoning`, which treats both as "no reasoning".
     pub fn from_responses(req: &ResponsesRequest) -> Self {
-        let Some(effort) = req.reasoning.as_ref().and_then(|r| r.effort.as_deref()) else {
+        if let Ok(value) = serde_json::to_value(req) {
+            Self::from_responses_value(&value)
+        } else {
+            EffortRequest::Unspecified
+        }
+    }
+
+    /// Value-based variant for lossless protocol adapters.
+    pub fn from_responses_value(req: &Value) -> Self {
+        let Some(effort) = req
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+        else {
             return EffortRequest::Unspecified;
         };
         match effort.trim().to_ascii_lowercase().as_str() {
@@ -71,8 +84,16 @@ impl EffortRequest {
     /// `effortLevel` all end up as `output_config.effort`; `thinking.type`
     /// carries the on/off decision.
     pub fn from_anthropic(req: &AnthropicRequest) -> Self {
+        if let Ok(value) = serde_json::to_value(req) {
+            Self::from_anthropic_value(&value)
+        } else {
+            EffortRequest::Unspecified
+        }
+    }
+
+    /// Value-based variant for lossless protocol adapters.
+    pub fn from_anthropic_value(req: &Value) -> Self {
         if let Some(effort) = req
-            .extra
             .get("output_config")
             .and_then(|v| v.get("effort"))
             .and_then(Value::as_str)
@@ -89,7 +110,6 @@ impl EffortRequest {
         }
 
         let thinking = req
-            .extra
             .get("thinking")
             .and_then(|v| v.as_object())
             .and_then(|o| o.get("type").and_then(Value::as_str));

@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::effort::{EffortPolicy, EffortRequest};
 use crate::error::{Error, Result};
 use crate::hooks::{HookChain, HookStage};
-use crate::models::{anthropic, openai};
+use crate::models::openai;
 use crate::protocol::{
     self, ClientApi, Envelope, NormalizeOptions, ParsedRequest, RouteMode, StreamContext,
 };
@@ -187,6 +187,7 @@ fn raw_openai_request_is_reasoning(value: &Value) -> bool {
 /// Whether a Responses request asks for reasoning. Codex sends
 /// `reasoning: {"effort": ...}`; any explicit effort above the default
 /// (`none`/`minimal`) selects the configured reasoning model.
+#[cfg(test)]
 fn responses_request_is_reasoning(req: &crate::models::responses::ResponsesRequest) -> bool {
     req.reasoning
         .as_ref()
@@ -194,13 +195,13 @@ fn responses_request_is_reasoning(req: &crate::models::responses::ResponsesReque
         .is_some_and(|e| !matches!(e, "none" | "minimal"))
 }
 
-/// Whether an Anthropic request asks for thinking (`enabled` or `adaptive`).
-fn anthropic_request_is_reasoning(req: &anthropic::AnthropicRequest) -> bool {
-    req.extra
-        .get("thinking")
-        .and_then(|v| v.as_object())
-        .and_then(|o| o.get("type").and_then(|t| t.as_str()))
-        .is_some_and(|t| matches!(t, "enabled" | "adaptive"))
+/// Same reasoning check from the raw lossless envelope.
+fn raw_responses_request_is_reasoning(value: &Value) -> bool {
+    value
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+        .is_some_and(|e| !matches!(e, "none" | "minimal"))
 }
 
 /// Same thinking check from the untouched JSON envelope for native fast paths.
@@ -261,35 +262,26 @@ pub async fn proxy_anthropic(
         // Non-native routes fall through to the typed hook/translation path.
     }
 
-    let anthropic_req = match ParsedRequest::parse(ClientApi::Messages, &envelope)? {
-        ParsedRequest::Messages(req) => req,
-        _ => return Err(Error::Internal("messages protocol adapter mismatch".into())),
-    };
-
-    tracing::debug!(
-        "Detected Anthropic format request for model: {}",
-        anthropic_req.model
-    );
-    let is_streaming = anthropic_req.stream.unwrap_or(false);
-
-    // Run hooks on the original Anthropic request. The default chain only
-    // has a TRACE logging hook here, so skip the Value round-trip when it
-    // would not emit anything.
-    let anthropic_req = if hook_chain.runs_hooks(HookStage::RequestReceived) {
-        let data: Value = serde_json::to_value(&anthropic_req)?;
-        let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
-        match ParsedRequest::from_value(ClientApi::Messages, data)? {
-            ParsedRequest::Messages(req) => req,
-            _ => return Err(Error::Internal("messages protocol adapter mismatch".into())),
-        }
-    } else {
-        anthropic_req
-    };
-
+    // Hooks run on the lossless JSON payload; every fallback translation is
+    // schema-driven from this Value (no typed Anthropic request parsing).
+    let mut request_value = envelope.value().clone();
+    if hook_chain.runs_hooks(HookStage::RequestReceived) {
+        request_value = hook_chain.execute(HookStage::RequestReceived, request_value, &config)?;
+    }
+    let model_name = request_value
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Transform("missing or invalid field `model`".to_string()))?
+        .to_string();
+    let is_streaming = request_value
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    tracing::debug!("Detected Anthropic format request for model: {model_name}");
     if config.verbose {
         tracing::trace!(
             "Request payload: {}",
-            serde_json::to_string_pretty(&anthropic_req).unwrap_or_default()
+            serde_json::to_string_pretty(&request_value).unwrap_or_default()
         );
     }
 
@@ -300,13 +292,13 @@ pub async fn proxy_anthropic(
     // tool loop would return plain text and Claude would report "Did 0
     // searches".
     if config.websearch_available()
-        && let Some(query) = search::native::detect(&anthropic_req)
+        && let Some(query) = search::native::detect_value(&request_value)
     {
         return proxy_native_search(
             &client,
             &config,
             &hook_chain,
-            &anthropic_req,
+            &model_name,
             &query,
             is_streaming,
             session_id.as_deref(),
@@ -316,13 +308,13 @@ pub async fn proxy_anthropic(
 
     // Anthropic carries thinking in `thinking.type` (not `reasoning_effort`),
     // so decide the reasoning/completion default before transforming.
-    let is_reasoning = anthropic_request_is_reasoning(&anthropic_req);
+    let is_reasoning = raw_anthropic_request_is_reasoning(&request_value);
     // Claude Code's real effort knob is `output_config.effort`; read it off the
     // original body, before the transform consumes it.
-    let effort = EffortRequest::from_anthropic(&anthropic_req);
+    let effort = EffortRequest::from_anthropic_value(&request_value);
     // Resolve the route before the transform so provider capabilities like
     // `supports_cache_control` can shape the converted payload.
-    let route = ModelRoute::new(&config, &anthropic_req.model, is_reasoning)?;
+    let route = ModelRoute::new(&config, &model_name, is_reasoning)?;
     // Capability map: native Messages forwarding when the entry speaks
     // /v1/messages and no normalization extensions are installed; otherwise
     // Messages -> Chat fallback translation. Other upstream protocols fail
@@ -334,7 +326,7 @@ pub async fn proxy_anthropic(
             &config,
             &hook_chain,
             &route,
-            envelope,
+            Envelope::from_value(envelope.value().clone())?,
             crate::providers::UpstreamProtocol::Messages,
             is_streaming,
             session_id.as_deref(),
@@ -342,9 +334,13 @@ pub async fn proxy_anthropic(
         )
         .await;
     }
-    let openai_req = ParsedRequest::Messages(anthropic_req).to_chat(NormalizeOptions {
-        cache_control: route.entry.supports_cache_control,
-    })?;
+    let openai_req = protocol::normalize_request(
+        ClientApi::Messages,
+        &request_value,
+        &NormalizeOptions {
+            cache_control: route.entry.supports_cache_control,
+        },
+    )?;
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
     tracing::debug!(
@@ -1038,7 +1034,7 @@ async fn proxy_native_search(
     client: &Client,
     config: &Config,
     hook_chain: &HookChain,
-    anthropic_req: &anthropic::AnthropicRequest,
+    model: &str,
     query: &str,
     client_streaming: bool,
     session_id: Option<&str>,
@@ -1079,7 +1075,7 @@ async fn proxy_native_search(
 
     if client_streaming {
         let sse = search::native::response_sse(
-            &anthropic_req.model,
+            model,
             &result,
             input_tokens,
             output_tokens,
@@ -1089,7 +1085,7 @@ async fn proxy_native_search(
     }
 
     let body =
-        search::native::response_body(&anthropic_req.model, &result, input_tokens, output_tokens);
+        search::native::response_body(model, &result, input_tokens, output_tokens);
     let body = hook_chain.execute(HookStage::BeforeResponse, body, config)?;
     Ok(Json(body).into_response())
 }
@@ -1566,34 +1562,24 @@ pub async fn proxy_responses(
             .await;
         }
     }
-    let responses_req = match ParsedRequest::parse(ClientApi::Responses, &envelope)? {
-        ParsedRequest::Responses(req) => req,
-        _ => return Err(Error::Internal("responses protocol adapter mismatch".into())),
-    };
-
-    tracing::debug!(
-        "Detected Responses format request for model: {}",
-        responses_req.model
-    );
-    let is_streaming = responses_req.stream.unwrap_or(false);
-
-    // Run hooks on the original Responses request (skip the Value round-trip
-    // when only disabled TRACE logging is registered for this stage).
-    let responses_req = if hook_chain.runs_hooks(HookStage::RequestReceived) {
-        let data: Value = serde_json::to_value(&responses_req)?;
-        let data = hook_chain.execute(HookStage::RequestReceived, data, &config)?;
-        match ParsedRequest::from_value(ClientApi::Responses, data)? {
-            ParsedRequest::Responses(req) => req,
-            _ => return Err(Error::Internal("responses protocol adapter mismatch".into())),
-        }
-    } else {
-        responses_req
-    };
-
+    let mut request_value = envelope.value().clone();
+    if hook_chain.runs_hooks(HookStage::RequestReceived) {
+        request_value = hook_chain.execute(HookStage::RequestReceived, request_value, &config)?;
+    }
+    let model_name = request_value
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Transform("missing or invalid field `model`".to_string()))?
+        .to_string();
+    let is_streaming = request_value
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    tracing::debug!("Detected Responses format request for model: {model_name}");
     if config.verbose {
         tracing::trace!(
             "Request payload: {}",
-            serde_json::to_string_pretty(&responses_req).unwrap_or_default()
+            serde_json::to_string_pretty(&request_value).unwrap_or_default()
         );
     }
 
@@ -1601,14 +1587,14 @@ pub async fn proxy_responses(
     // The transformed OpenAI request keeps `reasoning_effort` unset (many
     // OpenAI-compatible providers reject the field), so the decision is made
     // here instead of inside `apply_openai_model_override`.
-    let is_reasoning = responses_request_is_reasoning(&responses_req);
-    let effort = EffortRequest::from_responses(&responses_req);
+    let is_reasoning = raw_responses_request_is_reasoning(&request_value);
+    let effort = EffortRequest::from_responses_value(&request_value);
 
     let openai_req =
-        ParsedRequest::Responses(responses_req.clone()).to_chat(NormalizeOptions::default())?;
+        protocol::normalize_request(ClientApi::Responses, &request_value, &NormalizeOptions::default())?;
 
     // Route on the model the client sent (see `proxy_openai`).
-    let route = ModelRoute::new(&config, &openai_req.model, is_reasoning)?;
+    let route = ModelRoute::new(&config, &model_name, is_reasoning)?;
     let plan = protocol::plan_route(&route.entry, ClientApi::Responses, !extensions.is_empty())?;
     if plan.mode == RouteMode::NativeRaw {
         return proxy_native_request(
@@ -1624,6 +1610,10 @@ pub async fn proxy_responses(
         )
         .await;
     }
+    // Typed echo request is still used by the response renderer for now;
+    // translation itself above is fully Value-based.
+    let responses_req: crate::models::responses::ResponsesRequest =
+        serde_json::from_value(request_value)?;
     let mut openai_req = route.apply(openai_req);
     route.apply_effort(&mut openai_req, effort);
 

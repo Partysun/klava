@@ -24,6 +24,8 @@ use crate::providers::{Model, UpstreamProtocol};
 use crate::responses::{ResponsesStreamConverter, openai_to_responses, responses_to_openai};
 use crate::stream_converter::UniversalConverter;
 
+mod adapters;
+
 /// Client-facing wire API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientApi {
@@ -203,6 +205,12 @@ pub trait ProtocolAdapter: Send + Sync {
     /// Parse a lossless envelope into the typed request schema.
     fn parse(&self, envelope: &Envelope) -> Result<ParsedRequest>;
 
+    /// Lossless Value-based fallback translation into Chat Completions.
+    /// Unknown fields are handled explicitly by the adapter (never silently
+    /// dropped on the fallback path).
+    fn normalize(&self, value: &Value, options: &NormalizeOptions)
+        -> Result<openai::OpenAIRequest>;
+
     /// Fallback-translate a typed client request into Chat Completions.
     fn to_chat(&self, req: ParsedRequest, options: NormalizeOptions)
         -> Result<openai::OpenAIRequest>;
@@ -224,6 +232,9 @@ impl ProtocolAdapter for ChatAdapter {
         Ok(ParsedRequest::Chat(serde_json::from_value(
             envelope.value().clone(),
         )?))
+    }
+    fn normalize(&self, value: &Value, _options: &NormalizeOptions) -> Result<openai::OpenAIRequest> {
+        serde_json::from_value(value.clone()).map_err(Into::into)
     }
     fn to_chat(
         &self,
@@ -256,6 +267,9 @@ impl ProtocolAdapter for MessagesAdapter {
         Ok(ParsedRequest::Messages(serde_json::from_value(
             envelope.value().clone(),
         )?))
+    }
+    fn normalize(&self, value: &Value, options: &NormalizeOptions) -> Result<openai::OpenAIRequest> {
+        adapters::messages_to_chat(value, options)
     }
     fn to_chat(
         &self,
@@ -290,6 +304,9 @@ impl ProtocolAdapter for ResponsesAdapter {
         Ok(ParsedRequest::Responses(serde_json::from_value(
             envelope.value().clone(),
         )?))
+    }
+    fn normalize(&self, value: &Value, _options: &NormalizeOptions) -> Result<openai::OpenAIRequest> {
+        adapters::responses_to_chat(value)
     }
     fn to_chat(
         &self,
@@ -327,6 +344,16 @@ pub fn adapter(api: ClientApi) -> &'static dyn ProtocolAdapter {
         ClientApi::Messages => &MESSAGES_ADAPTER,
         ClientApi::Responses => &RESPONSES_ADAPTER,
     }
+}
+
+/// Normalize a client JSON payload into the canonical Chat Completions request
+/// through the schema adapter registry.
+pub fn normalize_request(
+    api: ClientApi,
+    value: &Value,
+    options: &NormalizeOptions,
+) -> Result<openai::OpenAIRequest> {
+    adapter(api).normalize(value, options)
 }
 
 /// Options that shape fallback translation into Chat Completions.

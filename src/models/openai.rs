@@ -156,23 +156,41 @@ impl<'de> Deserialize<'de> for ContentPart {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(deserializer)?;
         match v.get("type").and_then(Value::as_str) {
-            Some("text") => Ok(ContentPart::Text {
-                text: v
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            }),
-            Some("image_url") => Ok(ContentPart::ImageUrl {
-                image_url: ImageUrl {
-                    url: v
-                        .get("image_url")
-                        .and_then(|i| i.get("url"))
+            // Preserve extras (`cache_control`, provider fields, ...) verbatim:
+            // only the plain canonical shape becomes the typed variant.
+            Some("text")
+                if v.as_object()
+                    .is_some_and(|o| o.keys().all(|k| k == "type" || k == "text")) =>
+            {
+                Ok(ContentPart::Text {
+                    text: v
+                        .get("text")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
-                },
-            }),
+                })
+            }
+            Some("image_url")
+                if v.as_object().is_some_and(|o| {
+                    o.keys().all(|k| k == "type" || k == "image_url")
+                        && o.get("image_url")
+                            .and_then(Value::as_object)
+                            .is_some_and(|i| {
+                                i.keys().all(|k| k == "url")
+                            })
+                }) =>
+            {
+                Ok(ContentPart::ImageUrl {
+                    image_url: ImageUrl {
+                        url: v
+                            .get("image_url")
+                            .and_then(|i| i.get("url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    },
+                })
+            }
             _ => Ok(ContentPart::Other(v)),
         }
     }

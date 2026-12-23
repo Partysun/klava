@@ -33,28 +33,31 @@ const QUERY_PREFIX: &str = "Perform a web search for the query: ";
 /// tool. Returns `None` for every other request, so ordinary conversations are
 /// unaffected.
 pub fn detect(req: &anthropic::AnthropicRequest) -> Option<String> {
-    let has_server_tool = req.tools.as_ref().is_some_and(|tools| {
-        tools.iter().any(|t| {
-            t.tool_type
-                .as_deref()
-                .is_some_and(|ty| ty.starts_with(WEB_SEARCH_SERVER_TOOL_TYPE))
-        })
-    });
+    serde_json::to_value(req)
+        .ok()
+        .and_then(|value| detect_value(&value))
+}
+
+/// Lossless Value-based detection for the protocol adapter path.
+pub fn detect_value(req: &Value) -> Option<String> {
+    let has_server_tool = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|t| {
+                t.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ty| ty.starts_with(WEB_SEARCH_SERVER_TOOL_TYPE))
+            })
+        });
     if !has_server_tool {
         return None;
     }
 
-    let forced = req
-        .extra
-        .get("tool_choice")
-        .and_then(|tc| tc.get("type"))
-        .and_then(Value::as_str)
+    let tool_choice = req.get("tool_choice");
+    let forced = tool_choice.and_then(|tc| tc.get("type")).and_then(Value::as_str)
         == Some("tool")
-        && req
-            .extra
-            .get("tool_choice")
-            .and_then(|tc| tc.get("name"))
-            .and_then(Value::as_str)
+        && tool_choice.and_then(|tc| tc.get("name")).and_then(Value::as_str)
             == Some(WEB_SEARCH_TOOL_NAME);
     if !forced {
         return None;
@@ -63,23 +66,25 @@ pub fn detect(req: &anthropic::AnthropicRequest) -> Option<String> {
     // The query lives in the (single) user turn, embedded after a fixed
     // prefix. Fall back to the whole turn text so a changed prefix still
     // produces a usable query.
-    let query = req
-        .messages
+    let messages = req.get("messages")?.as_array()?;
+    let query = messages
         .iter()
         .rev()
-        .find(|m| m.role == "user")
-        .and_then(|m| match &m.content {
-            anthropic::MessageContent::Text(t) => Some(t.clone()),
-            anthropic::MessageContent::Blocks(blocks) => {
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| match m.get("content")? {
+            Value::String(t) => Some(t.clone()),
+            Value::Array(blocks) => {
                 let text: String = blocks
                     .iter()
-                    .filter_map(|b| match b {
-                        anthropic::ContentBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
+                    .filter_map(|b| {
+                        (b.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| b.get("text").and_then(Value::as_str))
+                            .flatten()
                     })
                     .collect();
                 (!text.is_empty()).then_some(text)
             }
+            _ => None,
         })
         .map(|text| {
             text.strip_prefix(QUERY_PREFIX)
