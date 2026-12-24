@@ -1,200 +1,88 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::error::Error;
-use crate::models::openai::*;
-use async_stream::stream;
 use bytes::Bytes;
 use serde_json::{Map, Value};
 use tokio_stream::Stream;
-use tokio_stream::StreamExt;
 
-/// Universal SSE stream converter
+use crate::error::Error;
+use crate::models::openai::*;
+use crate::protocol::stream::{SseAdapter, run_adapter};
+
+/// Test compatibility wrapper: drives the historical `ChatChunkConverter`
+/// trait through the unified Value/SSE framing engine.
 pub struct UniversalConverter<C: ChatChunkConverter> {
     converter: C,
-    buffer: Vec<u8>,
 }
 
 impl<C: ChatChunkConverter> UniversalConverter<C> {
     pub fn new(converter: C) -> Self {
-        Self {
-            converter,
-            buffer: Vec::new(),
-        }
+        Self { converter }
     }
 
     pub fn convert<S>(self, stream: S) -> impl Stream<Item = Result<Bytes, Error>> + 'static
     where
         S: Stream<Item = Result<Bytes, Error>> + Unpin + 'static,
     {
-        let mut this = self;
-
-        stream! {
-            tokio::pin!(stream);
-            while let Some(result) = stream.next().await {
-                let chunk = match result {
-                    Ok(c) => c,
-                    Err(e) => { yield Err(e); break; }
-                };
-
-                if this.buffer.is_empty() {
-                    // Fast path: process complete events directly from the
-                    // incoming chunk. When the buffer is empty (the common
-                    // case for chunks aligned to SSE event boundaries), copying
-                    // the whole chunk into the buffer only to drain it again is
-                    // wasted work. Only the unconsumed tail is retained.
-                    let mut start = 0usize;
-                    while let Some(rel) = chunk[start..].windows(2).position(|w| w == b"\n\n") {
-                        let end = start + rel + 2;
-                        let converted =
-                            Self::convert_event(&mut this.converter, &chunk[start..end]);
-                        start = end;
-                        match converted {
-                            Some(event) => {
-                                if !event.is_empty() {
-                                    yield Ok(Bytes::from(event));
-                                }
-                            }
-                            // Preserve early-return behavior on unparseable /
-                            // data-less events: the event is consumed but the
-                            // rest waits for the next chunk.
-                            None => break,
-                        }
-                    }
-                    if start < chunk.len() {
-                        this.buffer.extend_from_slice(&chunk[start..]);
-                    }
-                } else {
-                    this.buffer.extend_from_slice(&chunk);
-
-                    // Process all complete SSE events with a cursor and compact
-                    // the buffer once at the end of the chunk. Draining per
-                    // event made chunks carrying many small events O(n^2)
-                    // because every drain shifted the remaining bytes.
-                    let mut start = 0usize;
-                    while let Some(rel) = this.buffer[start..]
-                        .windows(2)
-                        .position(|w| w == b"\n\n")
-                    {
-                        let end = start + rel + 2;
-                        let converted =
-                            Self::convert_event(&mut this.converter, &this.buffer[start..end]);
-                        start = end;
-                        match converted {
-                            Some(event) => {
-                                if !event.is_empty() {
-                                    yield Ok(Bytes::from(event));
-                                }
-                            }
-                            // Preserve the original early-return behavior of
-                            // `extract_and_convert` (`?`) on unparseable /
-                            // data-less events: the event is consumed but
-                            // processing of the rest of this buffer waits for
-                            // the next chunk.
-                            None => break,
-                        }
-                    }
-                    if start > 0 {
-                        this.buffer.drain(..start);
-                    }
-                }
-            }
-
-            if this.converter.is_completed() {
-                return;
-            }
-
-            if !this.buffer.is_empty() {
-                match this.parse_partial() {
-                    Some(event) if !event.is_empty() => yield Ok(Bytes::from(event)),
-                    Some(_) => {} // Skip empty events
-                    None => {
-                        tracing::debug!("Dropping unparseable buffer at stream end");
-                    }
-                }
-            }
-
-            // Finalize
-            for event in this.converter.finalize() {
-                yield Ok(Bytes::from(this.converter.serialize(&event)));
-            }
-        }
+        run_adapter(
+            stream,
+            LegacyConverterAdapter {
+                converter: self.converter,
+            },
+        )
     }
+}
 
-    fn convert_event(converter: &mut C, raw_event: &[u8]) -> Option<Vec<u8>> {
-        let data_payload = Self::extract_data_payload(raw_event)?;
-        let data_payload = data_payload.as_ref();
+struct LegacyConverterAdapter<C: ChatChunkConverter> {
+    converter: C,
+}
 
-        if trim_ascii(data_payload) == b"[DONE]" {
-            if converter.forwards_done_marker() {
-                return Some(raw_event.to_vec());
-            }
-            return Some(Vec::new());
-        }
-
-        // Never swallow upstream error events: forward them verbatim so the
-        // client sees the real error (e.g. OpenRouter's `data: {"error":...}`
-        // on upstream provider failure) instead of a truncated stream that the
-        // AI SDK misreports as "OpenAI Chat stream ended without finish_reason".
-        if Self::is_upstream_error(data_payload) {
-            return Some(raw_event.to_vec());
-        }
-
-        let chat_chunk: StreamChunk = serde_json::from_slice(data_payload).ok()?;
-        let output_events = converter.process(&chat_chunk);
-        Some(Self::serialize_events(converter, output_events))
+fn serialize_events<C: ChatChunkConverter>(converter: &C, events: Vec<C::OutputEvent>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for event in events {
+        out.extend_from_slice(&converter.serialize(&event));
     }
+    out
+}
 
-    fn parse_partial(&mut self) -> Option<Vec<u8>> {
-        let data_payload = Self::extract_data_payload(&self.buffer)?;
-        let data = data_payload.as_ref();
-
-        let is_done = trim_ascii(data) == b"[DONE]";
-        if is_done {
-            self.buffer.clear();
-            if self.converter.forwards_done_marker() {
-                return Some(b"data: [DONE]\n\n".to_vec());
-            }
-            return Some(Vec::new());
-        }
-
-        // Forward an upstream error event that arrived without a trailing
-        // blank line / at stream end (see extract_and_convert).
-        let is_error = Self::is_upstream_error(data);
-        if is_error {
-            let raw = std::mem::take(&mut self.buffer);
-            return Some(raw);
-        }
-
-        let chat_chunk: StreamChunk = serde_json::from_slice(data).ok()?;
-        self.buffer.clear();
-
-        let output_events = self.converter.process(&chat_chunk);
-        Some(Self::serialize_events(&self.converter, output_events))
-    }
-
-    /// Serialize converted events, reusing the first event buffer instead of
-    /// allocating a fresh result and copying every event into it.
-    fn serialize_events(converter: &C, events: Vec<C::OutputEvent>) -> Vec<u8> {
-        let mut events = events.into_iter();
-        let Some(first) = events.next() else {
+impl<C: ChatChunkConverter> SseAdapter for LegacyConverterAdapter<C> {
+    fn on_event(&mut self, _raw: &[u8], value: &Value) -> Vec<u8> {
+        let Ok(chunk) = serde_json::from_value::<StreamChunk>(value.clone()) else {
             return Vec::new();
         };
-        let mut result = converter.serialize(&first);
-        for event in events {
-            result.extend_from_slice(&converter.serialize(&event));
-        }
-        result
+        let events = self.converter.process(&chunk);
+        serialize_events(&self.converter, events)
     }
 
-    fn extract_data_payload(event: &[u8]) -> Option<Cow<'_, [u8]>> {
+    fn is_completed(&self) -> bool {
+        self.converter.is_completed()
+    }
+
+    fn forwards_done_marker(&self) -> bool {
+        self.converter.forwards_done_marker()
+    }
+
+    fn finalize(&mut self) -> Vec<u8> {
+        let events = self.converter.finalize();
+        serialize_events(&self.converter, events)
+    }
+}
+
+#[cfg(test)]
+impl<C: ChatChunkConverter> UniversalConverter<C> {
+    fn is_upstream_error(payload: &[u8]) -> bool {
+        serde_json::from_slice::<Value>(payload)
+            .ok()
+            .is_some_and(|value| value.get("error").is_some())
+    }
+
+    fn extract_data_payload(raw: &[u8]) -> Option<Cow<'_, [u8]>> {
         let mut single: Option<&[u8]> = None;
         let mut parts: Option<Vec<&[u8]>> = None;
-
-        for line in event.split(|&b| b == b'\n') {
+        for line in raw.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if let Some(payload) = line.strip_prefix(b"data:") {
-                let trimmed = trim_ascii(payload);
+                let trimmed = trim_ascii_bytes(payload);
                 if !trimmed.is_empty() {
                     if let Some(list) = parts.as_mut() {
                         list.push(trimmed);
@@ -206,67 +94,15 @@ impl<C: ChatChunkConverter> UniversalConverter<C> {
                 }
             }
         }
-
         if let Some(list) = parts {
             Some(Cow::Owned(list.join(&b'\n')))
         } else {
             single.map(Cow::Borrowed)
         }
     }
-
-    /// Whether an SSE `data:` payload is an upstream error event
-    /// (`{"error": {...}}`), as emitted by OpenAI-compatible providers such as
-    /// OpenRouter when the upstream model provider fails mid-stream.
-    ///
-    /// Uses a streaming probe that ignores every value outside a top-level
-    /// `"error"` key, avoiding building a full `Value` tree for every chunk.
-    fn is_upstream_error(payload: &[u8]) -> bool {
-        struct ErrorProbe {
-            has_error: bool,
-        }
-
-        impl<'de> serde::Deserialize<'de> for ErrorProbe {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct ProbeVisitor;
-
-                impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
-                    type Value = bool;
-
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-
-                    fn visit_map<A>(self, mut map: A) -> Result<bool, A::Error>
-                    where
-                        A: serde::de::MapAccess<'de>,
-                    {
-                        let mut has_error = false;
-                        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                            if key == "error" {
-                                has_error = true;
-                            }
-                        }
-                        Ok(has_error)
-                    }
-                }
-
-                deserializer
-                    .deserialize_map(ProbeVisitor)
-                    .map(|has_error| ErrorProbe { has_error })
-            }
-        }
-
-        serde_json::from_slice::<ErrorProbe>(payload)
-            .ok()
-            .is_some_and(|probe| probe.has_error)
-    }
 }
 
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
+fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
         .position(|b| !b.is_ascii_whitespace())
@@ -287,20 +123,10 @@ pub trait ChatChunkConverter: Send + 'static {
 
     fn serialize(&self, event: &Self::OutputEvent) -> Vec<u8>;
 
-    /// Whether the converter has emitted its completion event.
-    /// UniversalConverter checks this after each process() call to:
-    /// - Skip trailing chunks that vLLM/CloudRu sends after finish_reason
-    /// - Avoid calling finalize() when the converter already completed
     fn is_completed(&self) -> bool {
         false
     }
 
-    /// Whether a raw upstream `data: [DONE]` event is forwarded verbatim.
-    ///
-    /// OpenAI Chat streams use it as the terminator. Converted Responses and
-    /// Anthropic streams must not forward it: their clients either ignore
-    /// `[DONE]` or stop reading at it before the converter's synthetic
-    /// completion event arrives.
     fn forwards_done_marker(&self) -> bool {
         true
     }

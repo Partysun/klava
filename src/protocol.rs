@@ -22,7 +22,7 @@ use crate::providers::{Model, UpstreamProtocol};
 
 mod adapters;
 mod envelope;
-mod stream;
+pub(crate) mod stream;
 
 pub use envelope::Envelope;
 

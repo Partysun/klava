@@ -9,4 +9,5 @@ pub mod protocol;
 pub mod providers;
 pub mod search;
 pub mod session;
+pub mod stream;
 pub mod usage;

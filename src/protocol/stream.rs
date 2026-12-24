@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio_stream::{Stream, StreamExt};
 
 use crate::error::Error;
+use klava_wire::stream::{extract_data_payload, find_event_end, trim_ascii};
 use crate::utils::{
     new_anthropic_message_id, new_anthropic_tool_id, new_openai_tool_id,
     openai_to_anthropic_id as to_anthropic_id, openai_to_call_id,
@@ -28,66 +29,6 @@ use crate::utils::{
 // ---------------------------------------------------------------------------
 // Byte-safe SSE framing + shared event dispatch
 // ---------------------------------------------------------------------------
-
-/// Find the exclusive end of the next complete SSE event at or after `from`.
-/// Supports both `\n\n` (LF) and `\r\n\r\n` (CRLF) blank-line separators.
-fn find_event_end(buffer: &[u8], from: usize) -> Option<usize> {
-    let bytes = &buffer[from..];
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                return Some(from + i + 2);
-            }
-            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
-                return Some(from + i + 3);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map(|i| i + 1)
-        .unwrap_or(start);
-    &bytes[start..end]
-}
-
-/// Extract the joined `data:` payload of one SSE event (multiple `data:`
-/// lines are joined with `\n`, matching the SSE spec). Returns `None` when
-/// the event carries no non-empty data line.
-fn extract_data_payload(event: &[u8]) -> Option<Vec<u8>> {
-    let mut single: Option<Vec<u8>> = None;
-    let mut multiple: Option<Vec<Vec<u8>>> = None;
-    for line in event.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if let Some(payload) = line.strip_prefix(b"data:") {
-            let trimmed = trim_ascii(payload);
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(parts) = multiple.as_mut() {
-                parts.push(trimmed.to_vec());
-            } else if let Some(first) = single.take() {
-                multiple = Some(vec![first, trimmed.to_vec()]);
-            } else {
-                single = Some(trimmed.to_vec());
-            }
-        }
-    }
-    match multiple {
-        Some(parts) => Some(parts.join(&b'\n')),
-        None => single,
-    }
-}
 
 /// Schema adapter consuming raw JSON `Value` chunks from an SSE stream.
 pub(crate) trait SseAdapter: Send + 'static {
@@ -249,6 +190,13 @@ pub(crate) struct ChatRawAdapter {
     tool_call_ids: HashMap<u64, String>,
     tool_call_types: HashMap<u64, String>,
     completed: bool,
+}
+
+impl ChatRawAdapter {
+    #[cfg(test)]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.completed
+    }
 }
 
 /// Rewrite null tool-call id/type from prior chunks. Returns true if mutated.
@@ -951,7 +899,7 @@ fn map_finish_reason_to_stop_reason(reason: &str) -> &'static str {
     }
 }
 
-fn anthropic_usage_json(usage: Option<&Value>) -> Value {
+pub(crate) fn anthropic_usage_json(usage: Option<&Value>) -> Value {
     let Some(usage) = usage.and_then(Value::as_object) else {
         return json!({ "output_tokens": 0 });
     };

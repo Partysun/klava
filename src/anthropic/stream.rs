@@ -1,120 +1,48 @@
-use crate::models::openai::{DeltaToolCall, StreamChunk, Usage};
-use crate::stream_converter::ChatChunkConverter;
-use crate::utils::{
-    new_anthropic_message_id, new_anthropic_tool_id, openai_to_anthropic_id as to_anthropic_id,
-    openai_to_tool_id as to_tool_id,
-};
+use crate::models::openai::{StreamChunk, Usage};
+use crate::protocol::stream::{MessagesStreamAdapter, SseAdapter};
 use serde_json::{Value, json};
 
-/// One streamed `tool_use` content block.
-#[derive(Debug, Clone)]
-struct ToolCallBlock {
-    /// Tool call index from the OpenAI Chat stream; parallel calls keep
-    /// distinct indexes and their deltas may arrive interleaved.
-    upstream_index: usize,
-    /// Anthropic content block index, assigned when the block starts.
-    content_index: usize,
-    id: String,
-    name: String,
-    arguments: String,
-    started: bool,
-}
-
-/// Return the new argument suffix to append/emit, borrowing from `args` so the
-/// caller can push it into the accumulator and the event without an
-/// intermediate `String` allocation.
-///
-/// Deduplicates providers that resend cumulative/full JSON.
-fn tool_argument_delta<'a>(accumulated: &str, args: &'a str) -> Option<&'a str> {
-    if args.is_empty() {
-        return None;
-    }
-
-    // `IgnoredAny` validates JSON syntax without building a Value tree.
-    let is_complete_json = serde_json::from_str::<serde::de::IgnoredAny>(args).is_ok();
-    if is_complete_json && !accumulated.is_empty() {
-        args.strip_prefix(accumulated)
-            .filter(|missing| !missing.is_empty())
-    } else {
-        Some(args)
-    }
-}
-
-fn message_delta_usage(usage: Option<&Usage>) -> Value {
-    match usage {
-        Some(usage) => {
-            let cached = usage
-                .prompt_tokens_details
-                .as_ref()
-                .map(|d| d.cached_tokens)
-                .unwrap_or(0);
-            let cache_write = usage
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|d| d.extra.get("cache_write_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let mut out = json!({
-                "input_tokens": usage.prompt_tokens,
-                "output_tokens": usage.completion_tokens
-            });
-            if cached > 0 {
-                out["cache_read_input_tokens"] = json!(cached);
-            }
-            if cache_write > 0 {
-                out["cache_creation_input_tokens"] = json!(cache_write);
-            }
-            if let Some(obj) = out.as_object_mut() {
-                for (key, value) in &usage.extra {
-                    obj.insert(key.clone(), value.clone());
-                }
-            }
-            out
-        }
-        // The Anthropic SDK requires `output_tokens` to be an integer.
-        None => json!({ "output_tokens": 0 }),
-    }
-}
-
-/// Event produced by the stream converter
+/// Test-only golden-parity wrapper over the Value-based Messages stream
+/// adapter. Keeps the historical typed event view used by the converter tests
+/// without duplicating the state machine.
 #[derive(Debug, Clone)]
 pub struct AnthropicStreamEvent {
     pub event_type: String,
     pub data: Value,
 }
 
-/// State machine for the converter
-#[derive(Debug, Clone)]
-enum ConverterState {
-    Initial,
-    MessageInProgress,
-    Reasoning,
-    Text,
-    ToolUse,
-    Completed,
+fn parse_events(bytes: &[u8]) -> Vec<AnthropicStreamEvent> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut events = Vec::new();
+    for block in text.split("\n\n") {
+        if block.trim().is_empty() {
+            continue;
+        }
+        let mut event_type = None;
+        let mut data = None;
+        for line in block.lines() {
+            if let Some(value) = line.strip_prefix("event: ") {
+                event_type = Some(value.to_string());
+            } else if let Some(value) = line.strip_prefix("data: ")
+                && let Ok(parsed) = serde_json::from_str::<Value>(value)
+            {
+                data = Some(parsed);
+            }
+        }
+        if let (Some(event_type), Some(data)) = (event_type, data) {
+            events.push(AnthropicStreamEvent { event_type, data });
+        }
+    }
+    events
 }
 
-/// Anthropic SSE stream converter
-///
-/// Converts OpenAI ChatCompletion SSE chunks into Anthropic Messages API SSE events.
-/// Implements `ChatChunkConverter` so it plugs directly into `UniversalConverter`.
+fn message_delta_usage(usage: Option<&Usage>) -> Value {
+    let value = usage.map(|u| serde_json::to_value(u).unwrap_or(Value::Null));
+    crate::protocol::stream::anthropic_usage_json(value.as_ref())
+}
+
 pub struct AnthropicStreamConverter {
-    // Configuration
-    message_id: Option<String>,
-    model: Option<String>,
-
-    // State machine
-    state: ConverterState,
-    /// Next free content block index.
-    content_index: usize,
-
-    // Tool call state (one entry per upstream tool call index)
-    tool_calls: Vec<ToolCallBlock>,
-
-    // Flags
-    completed: bool,
-    /// Last usage seen on any chunk (including a trailing usage-only chunk).
-    last_usage: Option<Usage>,
+    adapter: MessagesStreamAdapter,
 }
 
 impl Default for AnthropicStreamConverter {
@@ -126,627 +54,25 @@ impl Default for AnthropicStreamConverter {
 impl AnthropicStreamConverter {
     pub fn new() -> Self {
         Self {
-            message_id: None,
-            model: None,
-            state: ConverterState::Initial,
-            content_index: 0,
-            tool_calls: Vec::new(),
-            completed: false,
-            last_usage: None,
+            adapter: MessagesStreamAdapter::new(),
         }
     }
 
-    // -----------------------------------------------------------------------
-    // State transition helpers
-    // -----------------------------------------------------------------------
-
-    fn transition_to(&mut self, new_state: ConverterState) {
-        self.state = new_state;
+    pub fn process(&mut self, chunk: &StreamChunk) -> Vec<AnthropicStreamEvent> {
+        let value = serde_json::to_value(chunk).unwrap_or(Value::Null);
+        let bytes = self.adapter.on_event(&[], &value);
+        parse_events(&bytes)
     }
 
-    // -----------------------------------------------------------------------
-    // Event construction
-    // -----------------------------------------------------------------------
-
-    fn create_event(&self, event_type: &str, data: Value) -> AnthropicStreamEvent {
-        AnthropicStreamEvent {
-            event_type: event_type.to_string(),
-            data,
-        }
+    pub fn finalize(&mut self) -> Vec<AnthropicStreamEvent> {
+        parse_events(&self.adapter.finalize())
     }
 
-    // -----------------------------------------------------------------------
-    // Phase: Message start
-    // -----------------------------------------------------------------------
-
-    fn message_start_event(&mut self) -> AnthropicStreamEvent {
-        if self.message_id.is_none() {
-            self.message_id = Some(new_anthropic_message_id());
-        }
-        if self.model.is_none() {
-            self.model = Some("unknown".to_string());
-        }
-
-        let message_data = json!({
-            "id": self.message_id.as_ref().unwrap(),
-            "type": "message",
-            "role": "assistant",
-            "model": self.model.as_ref().unwrap(),
-            "content": [],
-            "stop_reason": Value::Null,
-            "stop_sequence": Value::Null,
-            "usage": {
-                "input_tokens": 0,
-                "output_tokens": 0
-            }
-        });
-        let mut data = json!({ "type": "message_start", "message": null });
-        if let Some(slot) = data.get_mut("message") {
-            *slot = message_data;
-        }
-        self.create_event("message_start", data)
+    pub fn is_completed(&self) -> bool {
+        SseAdapter::is_completed(&self.adapter)
     }
 
-    fn create_message_start(
-        &mut self,
-        chunk: &StreamChunk,
-        events: &mut Vec<AnthropicStreamEvent>,
-    ) {
-        if matches!(self.state, ConverterState::Initial) {
-            // Initialize from first chunk
-            if self.message_id.is_none() {
-                self.message_id = Some(to_anthropic_id(&chunk.id));
-                // Fall back to a freshly minted id if upstream gave us
-                // something we couldn't sanitize (e.g. an unknown prefix).
-                if !self.message_id.as_ref().unwrap().starts_with("msg_") {
-                    self.message_id = Some(new_anthropic_message_id());
-                }
-            }
-            if self.model.is_none() {
-                self.model = Some(chunk.model.clone());
-            }
-
-            events.push(self.message_start_event());
-
-            self.transition_to(ConverterState::MessageInProgress);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase: Reasoning
-    // -----------------------------------------------------------------------
-
-    fn process_reasoning_delta(
-        &mut self,
-        reasoning: &str,
-        events: &mut Vec<AnthropicStreamEvent>,
-    ) {
-        if !matches!(self.state, ConverterState::Reasoning) {
-            // Start reasoning block
-            events.push(self.create_event(
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": self.content_index,
-                    "content_block": {
-                        "type": "thinking",
-                        "thinking": "",
-                        "signature": ""
-                    }
-                }),
-            ));
-            self.transition_to(ConverterState::Reasoning);
-        }
-
-        // Emit reasoning delta
-        events.push(self.create_event(
-            "content_block_delta",
-            json!({
-                "type": "content_block_delta",
-                "index": self.content_index,
-                "delta": {
-                    "type": "thinking_delta",
-                    "thinking": reasoning
-                }
-            }),
-        ));
-    }
-
-    fn finish_reasoning(&mut self, events: &mut Vec<AnthropicStreamEvent>) {
-        if !matches!(self.state, ConverterState::Reasoning) {
-            return;
-        }
-
-        // The Anthropic SDK requires a signature on thinking blocks, and
-        // FreeHand drops unsigned thinking blocks on the next turn. Emit an
-        // opaque one before closing the block.
-        events.push(self.create_event(
-            "content_block_delta",
-            json!({
-                "type": "content_block_delta",
-                "index": self.content_index,
-                "delta": {
-                    "type": "signature_delta",
-                    "signature": "klava"
-                }
-            }),
-        ));
-
-        // Close reasoning block
-        events.push(self.create_event(
-            "content_block_stop",
-            json!({
-                "type": "content_block_stop",
-                "index": self.content_index,
-            }),
-        ));
-
-        self.content_index += 1;
-        self.transition_to(ConverterState::MessageInProgress);
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase: Text content
-    // -----------------------------------------------------------------------
-
-    fn process_content_delta(&mut self, content: &str, events: &mut Vec<AnthropicStreamEvent>) {
-        if !matches!(self.state, ConverterState::Text) {
-            // Start text block
-            events.push(self.create_event(
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": self.content_index,
-                    "content_block": {
-                        "type": "text",
-                        "text": ""
-                    }
-                }),
-            ));
-            self.transition_to(ConverterState::Text);
-        }
-
-        // Emit text delta
-        events.push(self.create_event(
-            "content_block_delta",
-            json!({
-                "type": "content_block_delta",
-                "index": self.content_index,
-                "delta": {
-                    "type": "text_delta",
-                    "text": content
-                }
-            }),
-        ));
-    }
-
-    fn finish_content(&mut self, events: &mut Vec<AnthropicStreamEvent>) {
-        if !matches!(self.state, ConverterState::Text) {
-            return;
-        }
-
-        // Close text block
-        events.push(self.create_event(
-            "content_block_stop",
-            json!({
-                "type": "content_block_stop",
-                "index": self.content_index,
-            }),
-        ));
-
-        self.content_index += 1;
-        self.transition_to(ConverterState::MessageInProgress);
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase: Tool calls
-    // -----------------------------------------------------------------------
-
-    fn start_tool_block(&mut self, pos: usize, events: &mut Vec<AnthropicStreamEvent>) {
-        if self.tool_calls[pos].started {
-            return;
-        }
-
-        let content_index = self.content_index;
-        // Once a block is open its id/name are no longer needed in state, so
-        // move them into the event instead of cloning. `arguments` stays in
-        // state for the end-of-stream JSON repair check.
-        let (id, name, pending_args) = {
-            let block = &mut self.tool_calls[pos];
-            block.started = true;
-            block.content_index = content_index;
-            let pending = (!block.arguments.is_empty()).then(|| block.arguments.clone());
-            (
-                std::mem::take(&mut block.id),
-                std::mem::take(&mut block.name),
-                pending,
-            )
-        };
-        self.content_index += 1;
-
-        let mut content_block = json!({
-            "type": "tool_use",
-            "id": null,
-            "name": null,
-            "input": {}
-        });
-        if let Some(slot) = content_block.get_mut("id") {
-            *slot = Value::String(id);
-        }
-        if let Some(slot) = content_block.get_mut("name") {
-            *slot = Value::String(name);
-        }
-        let mut data = json!({
-            "type": "content_block_start",
-            "index": content_index,
-            "content_block": null
-        });
-        if let Some(slot) = data.get_mut("content_block") {
-            *slot = content_block;
-        }
-        events.push(self.create_event("content_block_start", data));
-
-        // Arguments that arrived before the block had both an id and a name
-        // are flushed now that the block is open.
-        if let Some(pending) = pending_args {
-            let mut data = json!({
-                "type": "content_block_delta",
-                "index": content_index,
-                "delta": {
-                    "type": "input_json_delta",
-                    "partial_json": null
-                }
-            });
-            if let Some(slot) = data
-                .get_mut("delta")
-                .and_then(|delta| delta.get_mut("partial_json"))
-            {
-                *slot = Value::String(pending);
-            }
-            events.push(self.create_event("content_block_delta", data));
-        }
-    }
-
-    fn process_tool_call_delta(
-        &mut self,
-        tc: &DeltaToolCall,
-        events: &mut Vec<AnthropicStreamEvent>,
-    ) {
-        // The Anthropic Messages API requires tool_use ids to start with
-        // `toolu_`. Upstream OpenAI-format chunks carry `call_...` ids;
-        // rewrite the prefix so Claude Code (newer SDKs) and FreeHand accept
-        // the emitted `content_block_start`. The same string also flows back
-        // to the next request as `tool_use_id` on `tool_result` blocks, and
-        // `anthropic_to_openai` reverses the prefix back to `call_`.
-        let incoming_id = tc
-            .id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .map(to_tool_id);
-        let incoming_name = tc
-            .function
-            .as_ref()
-            .and_then(|f| f.name.as_deref())
-            .filter(|name| !name.is_empty());
-        let incoming_args = tc
-            .function
-            .as_ref()
-            .and_then(|f| f.arguments.as_deref())
-            .filter(|args| !args.is_empty());
-
-        // Track by the upstream `index`: parallel tool calls keep distinct
-        // indexes and their deltas can arrive interleaved.
-        let pos = if let Some(pos) = self
-            .tool_calls
-            .iter()
-            .position(|block| block.upstream_index == tc.index)
-        {
-            // Fill in a header split across chunks without opening a second block.
-            if !self.tool_calls[pos].started {
-                if let Some(id) = incoming_id {
-                    self.tool_calls[pos].id = id;
-                }
-                if let Some(name) = incoming_name {
-                    let block_name = &mut self.tool_calls[pos].name;
-                    if block_name.as_str() != name {
-                        block_name.clear();
-                        block_name.push_str(name);
-                    }
-                }
-            }
-            pos
-        } else {
-            if incoming_id.is_none() && incoming_name.is_none() && incoming_args.is_none() {
-                return;
-            }
-            let pos = self.tool_calls.len();
-            self.tool_calls.push(ToolCallBlock {
-                upstream_index: tc.index,
-                content_index: 0,
-                id: incoming_id.unwrap_or_else(new_anthropic_tool_id),
-                name: incoming_name.unwrap_or_default().to_string(),
-                arguments: String::new(),
-                started: false,
-            });
-            pos
-        };
-
-        if !self.tool_calls[pos].started
-            && !self.tool_calls[pos].id.is_empty()
-            && !self.tool_calls[pos].name.is_empty()
-        {
-            self.start_tool_block(pos, events);
-            self.transition_to(ConverterState::ToolUse);
-        }
-
-        // Accumulate arguments (with duplicate detection for vLLM/CloudRu).
-        if let Some(args) = incoming_args {
-            let delta = {
-                let block = &self.tool_calls[pos];
-                tool_argument_delta(&block.arguments, args)
-            };
-            if let Some(delta) = delta {
-                self.tool_calls[pos].arguments.push_str(delta);
-                if self.tool_calls[pos].started {
-                    let content_index = self.tool_calls[pos].content_index;
-                    let mut data = json!({
-                        "type": "content_block_delta",
-                        "index": content_index,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": null
-                        }
-                    });
-                    if let Some(slot) = data
-                        .get_mut("delta")
-                        .and_then(|delta| delta.get_mut("partial_json"))
-                    {
-                        *slot = Value::String(delta.to_string());
-                    }
-                    events.push(self.create_event("content_block_delta", data));
-                }
-            }
-        }
-    }
-
-    fn finish_tool_calls(&mut self, events: &mut Vec<AnthropicStreamEvent>) {
-        if self.tool_calls.is_empty() {
-            return;
-        }
-
-        let calls = std::mem::take(&mut self.tool_calls);
-
-        for mut block in calls {
-            // Repair incomplete JSON arguments (vLLM/CloudRu sometimes sends
-            // tool call args without a closing brace).
-            let repair_brace = if !block.arguments.is_empty()
-                && serde_json::from_str::<serde::de::IgnoredAny>(&block.arguments).is_err()
-            {
-                let trimmed = block.arguments.trim_end();
-                let mut potential_fix = String::with_capacity(trimmed.len() + 2);
-                potential_fix.push_str(trimmed);
-                potential_fix.push_str(" }");
-                serde_json::from_str::<serde::de::IgnoredAny>(&potential_fix).is_ok()
-            } else {
-                false
-            };
-
-            if !block.started {
-                if block.name.is_empty() {
-                    block.name = "tool".to_string();
-                }
-                let content_index = self.content_index;
-                self.content_index += 1;
-                block.started = true;
-                block.content_index = content_index;
-                let id = std::mem::take(&mut block.id);
-                let name = std::mem::take(&mut block.name);
-                let mut content_block = json!({
-                    "type": "tool_use",
-                    "id": null,
-                    "name": null,
-                    "input": {}
-                });
-                if let Some(slot) = content_block.get_mut("id") {
-                    *slot = Value::String(id);
-                }
-                if let Some(slot) = content_block.get_mut("name") {
-                    *slot = Value::String(name);
-                }
-                let mut data = json!({
-                    "type": "content_block_start",
-                    "index": content_index,
-                    "content_block": null
-                });
-                if let Some(slot) = data.get_mut("content_block") {
-                    *slot = content_block;
-                }
-                events.push(self.create_event("content_block_start", data));
-                if !block.arguments.is_empty() {
-                    let args = std::mem::take(&mut block.arguments);
-                    let mut data = json!({
-                        "type": "content_block_delta",
-                        "index": content_index,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": null
-                        }
-                    });
-                    if let Some(slot) = data
-                        .get_mut("delta")
-                        .and_then(|delta| delta.get_mut("partial_json"))
-                    {
-                        *slot = Value::String(args);
-                    }
-                    events.push(self.create_event("content_block_delta", data));
-                }
-            }
-
-            if repair_brace {
-                events.push(self.create_event(
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": block.content_index,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": "}"
-                        }
-                    }),
-                ));
-            }
-
-            // Close tool_use block
-            events.push(self.create_event(
-                "content_block_stop",
-                json!({
-                    "type": "content_block_stop",
-                    "index": block.content_index,
-                }),
-            ));
-        }
-
-        self.transition_to(ConverterState::MessageInProgress);
-    }
-
-    // -----------------------------------------------------------------------
-    // Completion
-    // -----------------------------------------------------------------------
-
-    fn completion_events(
-        &self,
-        stop_reason: &str,
-        usage: Option<&Usage>,
-        events: &mut Vec<AnthropicStreamEvent>,
-    ) {
-        // `stop_details` travels on `message_delta` alongside `stop_reason`.
-        // It is present on a refusal and null otherwise.
-        let stop_details = (stop_reason == "refusal").then(
-            || json!({ "type": "refusal", "category": Value::Null, "explanation": Value::Null }),
-        );
-
-        let mut data = json!({
-            "type": "message_delta",
-            "delta": {
-                "stop_reason": stop_reason,
-                "stop_sequence": null,
-                "stop_details": null
-            },
-            "usage": null
-        });
-        if let Some(slot) = data
-            .get_mut("delta")
-            .and_then(|delta| delta.get_mut("stop_details"))
-        {
-            *slot = stop_details.unwrap_or(Value::Null);
-        }
-        if let Some(slot) = data.get_mut("usage") {
-            *slot = message_delta_usage(usage);
-        }
-        events.push(self.create_event("message_delta", data));
-        events.push(self.create_event("message_stop", json!({ "type": "message_stop" })));
-    }
-
-    fn process_completion(&mut self, chunk: &StreamChunk, events: &mut Vec<AnthropicStreamEvent>) {
-        if self.completed {
-            return;
-        }
-        self.completed = true;
-
-        // Close any open phase
-        self.finish_reasoning(events);
-        self.finish_content(events);
-        self.finish_tool_calls(events);
-
-        // Send message_delta with stop_reason
-        let stop_reason = chunk
-            .choices
-            .first()
-            .and_then(|c| c.finish_reason.as_ref())
-            .map(|r| match r.as_str() {
-                "tool_calls" => "tool_use",
-                "stop" => "end_turn",
-                "length" => "max_tokens",
-                "content_filter" => "refusal",
-                _ => "end_turn",
-            })
-            .unwrap_or("end_turn");
-
-        // `process` already saved this chunk's usage into `last_usage`.
-        self.completion_events(stop_reason, self.last_usage.as_ref(), events);
-
-        self.transition_to(ConverterState::Completed);
-    }
-}
-
-impl ChatChunkConverter for AnthropicStreamConverter {
-    type OutputEvent = AnthropicStreamEvent;
-
-    fn is_completed(&self) -> bool {
-        self.completed
-    }
-
-    fn forwards_done_marker(&self) -> bool {
-        false
-    }
-
-    fn process(&mut self, chunk: &StreamChunk) -> Vec<AnthropicStreamEvent> {
-        // Usage can arrive on its own trailing chunk after finish_reason; keep
-        // it for finalize() even though no more content may be emitted.
-        if let Some(usage) = &chunk.usage {
-            self.last_usage = Some(usage.clone());
-        }
-        if self.completed {
-            return Vec::new();
-        }
-
-        let mut events = Vec::with_capacity(8);
-
-        // Initialize state from first chunk
-        self.create_message_start(chunk, &mut events);
-
-        for choice in &chunk.choices {
-            let delta = &choice.delta;
-
-            //. Reasoning (must complete before other content)
-            if let Some(reasoning) = &delta.reasoning
-                && !reasoning.is_empty()
-            {
-                self.process_reasoning_delta(reasoning, &mut events);
-            }
-
-            //. Content text
-            if let Some(content) = &delta.content
-                && !content.is_empty()
-            {
-                // Finish reasoning first
-                self.finish_reasoning(&mut events);
-
-                self.process_content_delta(content, &mut events);
-            }
-
-            //. Tool calls
-            if let Some(tool_calls) = &delta.tool_calls {
-                // Finish reasoning/content first
-                self.finish_reasoning(&mut events);
-                self.finish_content(&mut events);
-
-                for tc in tool_calls {
-                    self.process_tool_call_delta(tc, &mut events);
-                }
-            }
-
-            //. Finish
-            if choice.finish_reason.is_some() {
-                self.process_completion(chunk, &mut events);
-                break;
-            }
-        }
-
-        events
-    }
-
-    fn serialize(&self, event: &AnthropicStreamEvent) -> Vec<u8> {
+    pub fn serialize(&self, event: &AnthropicStreamEvent) -> Vec<u8> {
         let mut out = Vec::with_capacity(event.event_type.len() + 16);
         out.extend_from_slice(b"event: ");
         out.extend_from_slice(event.event_type.as_bytes());
@@ -758,35 +84,30 @@ impl ChatChunkConverter for AnthropicStreamConverter {
         out.extend_from_slice(b"\n\n");
         out
     }
+}
+
+
+impl crate::stream_converter::ChatChunkConverter for AnthropicStreamConverter {
+    type OutputEvent = AnthropicStreamEvent;
+
+    fn process(&mut self, chunk: &StreamChunk) -> Vec<AnthropicStreamEvent> {
+        AnthropicStreamConverter::process(self, chunk)
+    }
+
+    fn serialize(&self, event: &AnthropicStreamEvent) -> Vec<u8> {
+        AnthropicStreamConverter::serialize(self, event)
+    }
+
+    fn is_completed(&self) -> bool {
+        AnthropicStreamConverter::is_completed(self)
+    }
+
+    fn forwards_done_marker(&self) -> bool {
+        false
+    }
 
     fn finalize(&mut self) -> Vec<AnthropicStreamEvent> {
-        if self.completed {
-            return Vec::new();
-        }
-        self.completed = true;
-
-        let mut events = Vec::with_capacity(8);
-
-        // An empty upstream stream still needs a message_start for the
-        // Anthropic SDK to assemble a message object.
-        if matches!(self.state, ConverterState::Initial) {
-            events.push(self.message_start_event());
-            self.transition_to(ConverterState::MessageInProgress);
-        }
-
-        // Safety net: close any open phases
-        self.finish_reasoning(&mut events);
-        self.finish_content(&mut events);
-        self.finish_tool_calls(&mut events);
-
-        // Some OpenAI-compatible upstreams end the stream without a
-        // finish_reason chunk. FreeHand raises StreamInterrupted when
-        // `message_stop`/`stop_reason` never arrives, so finish the message
-        // here with a normal end_turn stop reason.
-        self.completion_events("end_turn", self.last_usage.as_ref(), &mut events);
-        self.transition_to(ConverterState::Completed);
-
-        events
+        AnthropicStreamConverter::finalize(self)
     }
 }
 

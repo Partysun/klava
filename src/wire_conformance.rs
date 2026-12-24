@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use crate::models::openai::{OpenAIRequest, Usage};
 use crate::providers::{JigorBackend, Model, Type as ProviderType, UpstreamProtocol};
-use klava_wire::fixtures::{PROTOCOL_FIXTURES, SESSION_FIXTURES, SSE_FIXTURES, USAGE_FIXTURES};
+use klava_wire::fixtures::{
+    PROTOCOL_FIXTURES, SESSION_FIXTURES, SSE_FIXTURES, TRANSLATION_FIXTURES, USAGE_FIXTURES,
+};
 use klava_wire::providers::{ProviderKind, provider_kind};
 
 fn json(raw: &str) -> Value {
@@ -303,6 +305,135 @@ fn cli_session_resolution_matches_shared_fixtures() {
             assert_ne!(
                 body_session, other_entry,
                 "{name}: entry conversation scoped"
+            );
+        }
+    }
+}
+
+fn assert_json_subset(expected: &Value, actual: &Value, context: &str) {
+    match expected {
+        Value::Object(expected_obj) => {
+            let actual_obj = actual
+                .as_object()
+                .unwrap_or_else(|| panic!("{context}: expected object, got {actual}"));
+            for (key, expected_value) in expected_obj {
+                let actual_value = actual_obj
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{context}: missing key {key} in {actual}"));
+                assert_json_subset(expected_value, actual_value, &format!("{context}.{key}"));
+            }
+        }
+        Value::Array(expected_items) => {
+            let actual_items = actual
+                .as_array()
+                .unwrap_or_else(|| panic!("{context}: expected array, got {actual}"));
+            assert_eq!(
+                actual_items.len(),
+                expected_items.len(),
+                "{context}: array length in {actual}"
+            );
+            for (index, (expected_item, actual_item)) in
+                expected_items.iter().zip(actual_items).enumerate()
+            {
+                assert_json_subset(
+                    expected_item,
+                    actual_item,
+                    &format!("{context}[{index}]"),
+                );
+            }
+        }
+        _ => assert_eq!(expected, actual, "{context}"),
+    }
+}
+
+fn fixture_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = value;
+    for part in path.split('.') {
+        current = if let Ok(index) = part.parse::<usize>() {
+            current.get(index)?
+        } else {
+            current.get(part)?
+        };
+    }
+    Some(current)
+}
+
+#[test]
+fn cli_translation_request_fixtures_match() {
+    let fixtures = json(TRANSLATION_FIXTURES);
+    for case in fixtures["request_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let api = crate::protocol::ClientApi::from_surface(case["api"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("{name}: unknown api"));
+        let options = crate::protocol::NormalizeOptions {
+            cache_control: case["cache_control"].as_bool().unwrap_or(false),
+        };
+        let out = crate::protocol::normalize_request(api, &case["request"], &options)
+            .unwrap_or_else(|e| panic!("{name}: normalize failed: {e}"));
+        let actual = serde_json::to_value(out).unwrap();
+        assert_json_subset(&case["expect_request"], &actual, name);
+    }
+}
+
+#[test]
+fn cli_translation_response_fixtures_match() {
+    let fixtures = json(TRANSLATION_FIXTURES);
+    for case in fixtures["response_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let api = crate::protocol::ClientApi::from_surface(case["api"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("{name}: unknown api"));
+        let request = (!case["request"].is_null()).then_some(&case["request"]);
+        let rendered = crate::protocol::render_response_value(
+            api,
+            &case["chat_response"],
+            request,
+        )
+        .unwrap_or_else(|e| panic!("{name}: render failed: {e}"));
+        for check in case["checks"].as_array().unwrap() {
+            let path = check["path"].as_str().unwrap();
+            let expected = &check["equals"];
+            let actual = fixture_path(&rendered, path);
+            assert_eq!(actual, Some(expected), "{name}: path {path} in {rendered}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_translation_stream_fixtures_match() {
+    let fixtures = json(TRANSLATION_FIXTURES);
+    for case in fixtures["stream_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let api = crate::protocol::ClientApi::from_surface(case["api"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("{name}: unknown api"));
+        let stream_text = case["stream"].as_str().unwrap();
+        let chunk_size = case["chunk_size"].as_u64().unwrap_or(16) as usize;
+        let chunks: Vec<Result<Bytes, crate::error::Error>> = stream_text
+            .as_bytes()
+            .chunks(chunk_size.max(1))
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let converted = crate::protocol::convert_chat_stream(
+            api,
+            crate::protocol::StreamContext {
+                model: "fixture-model".to_string(),
+            },
+            stream::iter(chunks),
+        );
+        futures::pin_mut!(converted);
+        let mut text = String::new();
+        while let Some(item) = converted.next().await {
+            let bytes = item.unwrap_or_else(|e| panic!("{name}: stream error: {e}"));
+            text.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        for needle in case["expect_contains"].as_array().unwrap() {
+            let needle = needle.as_str().unwrap();
+            assert!(text.contains(needle), "{name}: missing {needle:?} in {text}");
+        }
+        for needle in case["expect_not_contains"].as_array().unwrap() {
+            let needle = needle.as_str().unwrap();
+            assert!(
+                !text.contains(needle),
+                "{name}: leaked {needle:?} in {text}"
             );
         }
     }

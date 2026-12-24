@@ -1,0 +1,511 @@
+{
+  "request_cases": [
+    {
+      "name": "messages_fallback_full",
+      "api": "messages",
+      "cache_control": true,
+      "request": {
+        "model": "client-model",
+        "max_tokens": 128,
+        "system": [
+          {
+            "type": "text",
+            "text": "be terse",
+            "cache_control": {"type": "ephemeral"}
+          }
+        ],
+        "messages": [
+          {"role": "user", "content": "hi"},
+          {
+            "role": "assistant",
+            "content": [
+              {"type": "text", "text": "calling"},
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "lookup",
+                "input": {"q": "rust"}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "result",
+                "is_error": true
+              },
+              {
+                "type": "document",
+                "title": "notes",
+                "context": "ctx",
+                "source": {"type": "text", "data": "hello"}
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "description": "Look up",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "q": {"type": "string", "format": "uri"}
+              }
+            }
+          }
+        ],
+        "tool_choice": {
+          "type": "tool",
+          "name": "lookup",
+          "disable_parallel_tool_use": true
+        },
+        "metadata": {"user_id": "u1"},
+        "top_k": 40,
+        "stop_sequences": ["STOP"],
+        "stream": false,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+        "service_tier": "flex"
+      },
+      "expect_request": {
+        "model": "client-model",
+        "max_tokens": 128,
+        "messages": [
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "be terse",
+                "cache_control": {"type": "ephemeral"}
+              }
+            ]
+          },
+          {"role": "user", "content": "hi"},
+          {
+            "role": "assistant",
+            "content": "calling",
+            "tool_calls": [
+              {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "arguments": "{\"q\":\"rust\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "Error: result",
+            "tool_call_id": "call_1"
+          },
+          {
+            "role": "user",
+            "content": "Document: notes\nContext: ctx\nhello"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up",
+              "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}}
+              }
+            }
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "function": {"name": "lookup"}
+        },
+        "parallel_tool_calls": false,
+        "metadata": {"user_id": "u1"},
+        "service_tier": "flex",
+        "top_k": 40,
+        "stop": ["STOP"],
+        "stream": false
+      }
+    },
+    {
+      "name": "responses_fallback_full",
+      "api": "responses",
+      "cache_control": false,
+      "request": {
+        "model": "gpt-client",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {"type": "input_text", "text": "look"},
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,AAAA"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "I will run."}]
+          },
+          {
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_one",
+            "name": "lookup",
+            "arguments": "{\"q\":\"x\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_one",
+            "output": "done"
+          }
+        ],
+        "instructions": "Be nice",
+        "max_output_tokens": 256,
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "reasoning": {"effort": "high"},
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup",
+            "description": "Look up",
+            "strict": false,
+            "parameters": {"type": "object", "properties": {}}
+          }
+        ],
+        "tool_choice": {"type": "function", "name": "lookup"},
+        "parallel_tool_calls": false,
+        "text": {
+          "format": {
+            "type": "json_schema",
+            "name": "answer",
+            "schema": {"type": "object"},
+            "strict": true
+          }
+        },
+        "metadata": {"session": "abc"},
+        "user": "u-1",
+        "service_tier": "flexible",
+        "store": true,
+        "max_tool_calls": 3,
+        "prompt_cache_key": "cache-1",
+        "safety_identifier": "safe-1",
+        "stream": false
+      },
+      "expect_request": {
+        "model": "gpt-client",
+        "messages": [
+          {"role": "system", "content": "Be nice"},
+          {
+            "role": "user",
+            "content": [
+              {"type": "text", "text": "look"},
+              {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,AAAA"}
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "I will run.",
+            "tool_calls": [
+              {
+                "id": "call_one",
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "arguments": "{\"q\":\"x\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "done",
+            "tool_call_id": "call_one"
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up",
+              "parameters": {"type": "object", "properties": {}}
+            }
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "function": {"name": "lookup"}
+        },
+        "parallel_tool_calls": false,
+        "reasoning_effort": "high",
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "answer",
+            "schema": {"type": "object"},
+            "strict": true
+          }
+        },
+        "metadata": {"session": "abc"},
+        "user": "u-1",
+        "service_tier": "flexible",
+        "store": true,
+        "max_tool_calls": 3,
+        "prompt_cache_key": "cache-1",
+        "safety_identifier": "safe-1",
+        "stream": false
+      }
+    }
+  ],
+  "response_cases": [
+    {
+      "name": "messages_response_full",
+      "api": "messages",
+      "chat_response": {
+        "id": "chatcmpl-abc123",
+        "object": "chat.completion",
+        "created": 42,
+        "model": "zai-org/GLM-4.7",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "The answer",
+              "reasoning_content": "Let me think...",
+              "tool_calls": [
+                {
+                  "id": "chatcmpl-tool-b8ce01f013736044",
+                  "type": "function",
+                  "function": {
+                    "name": "bash",
+                    "arguments": "{\"command\":\"ls\"}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "tool_calls"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 100,
+          "completion_tokens": 20,
+          "total_tokens": 120,
+          "prompt_tokens_details": {
+            "cached_tokens": 40,
+            "cache_write_tokens": 2,
+            "future_input_detail": 5
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 5,
+            "future_output_detail": 6
+          },
+          "cost": "0.001",
+          "future_counter": 3
+        }
+      },
+      "request": null,
+      "checks": [
+        {"path": "id", "equals": "msg_abc123"},
+        {"path": "type", "equals": "message"},
+        {"path": "model", "equals": "zai-org/GLM-4.7"},
+        {"path": "stop_reason", "equals": "tool_use"},
+        {"path": "content.0.type", "equals": "thinking"},
+        {"path": "content.0.thinking", "equals": "Let me think..."},
+        {"path": "content.1.type", "equals": "text"},
+        {"path": "content.1.text", "equals": "The answer"},
+        {"path": "content.2.type", "equals": "tool_use"},
+        {"path": "content.2.id", "equals": "toolu_b8ce01f013736044"},
+        {"path": "content.2.name", "equals": "bash"},
+        {"path": "content.2.input.command", "equals": "ls"},
+        {"path": "usage.input_tokens", "equals": 100},
+        {"path": "usage.output_tokens", "equals": 20},
+        {
+          "path": "usage.input_tokens_details.cache_read_input_tokens",
+          "equals": 40
+        },
+        {
+          "path": "usage.input_tokens_details.cache_creation_input_tokens",
+          "equals": 2
+        },
+        {
+          "path": "usage.input_tokens_details.future_input_detail",
+          "equals": 5
+        },
+        {
+          "path": "usage.output_tokens_details.thinking_tokens",
+          "equals": 5
+        },
+        {
+          "path": "usage.output_tokens_details.future_output_detail",
+          "equals": 6
+        },
+        {"path": "usage.cost", "equals": "0.001"},
+        {"path": "usage.future_counter", "equals": 3}
+      ]
+    },
+    {
+      "name": "responses_response_echo",
+      "api": "responses",
+      "chat_response": {
+        "id": "resp_orig",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gpt-4",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Hi",
+              "reasoning_content": "Let me think...",
+              "tool_calls": [
+                {
+                  "id": "chatcmpl-tool-b8ce01f013736044",
+                  "type": "function",
+                  "function": {
+                    "name": "bash",
+                    "arguments": "{\"command\":\"ls\"}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "tool_calls"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 100,
+          "completion_tokens": 20,
+          "total_tokens": 120,
+          "prompt_tokens_details": {"cached_tokens": 40},
+          "completion_tokens_details": {"reasoning_tokens": 5},
+          "cost": "0.001"
+        }
+      },
+      "request": {
+        "model": "gpt-4",
+        "input": "Hi",
+        "instructions": "Be nice",
+        "max_output_tokens": 256,
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "truncation": "auto",
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Gets weather",
+            "strict": false,
+            "parameters": {"type": "object", "properties": {}}
+          }
+        ],
+        "tool_choice": {"type": "function", "name": "get_weather"},
+        "parallel_tool_calls": false,
+        "store": true,
+        "metadata": {"session": "abc"},
+        "previous_response_id": "resp_prev",
+        "service_tier": "flexible"
+      },
+      "checks": [
+        {"path": "id", "equals": "resp_orig"},
+        {"path": "object", "equals": "response"},
+        {"path": "status", "equals": "completed"},
+        {"path": "model", "equals": "gpt-4"},
+        {"path": "instructions", "equals": "Be nice"},
+        {"path": "temperature", "equals": 0.3},
+        {"path": "top_p", "equals": 0.9},
+        {"path": "max_output_tokens", "equals": 256},
+        {"path": "tools.0.name", "equals": "get_weather"},
+        {"path": "tool_choice.name", "equals": "get_weather"},
+        {"path": "parallel_tool_calls", "equals": false},
+        {"path": "store", "equals": true},
+        {"path": "metadata.session", "equals": "abc"},
+        {"path": "previous_response_id", "equals": "resp_prev"},
+        {"path": "service_tier", "equals": "flexible"},
+        {"path": "output.0.type", "equals": "reasoning"},
+        {"path": "output.0.summary.0.text", "equals": "Let me think..."},
+        {"path": "output.1.type", "equals": "message"},
+        {"path": "output.1.content.0.text", "equals": "Hi"},
+        {"path": "output.2.type", "equals": "function_call"},
+        {"path": "output.2.call_id", "equals": "call_b8ce01f013736044"},
+        {"path": "output.2.name", "equals": "bash"},
+        {"path": "output.2.arguments", "equals": "{\"command\":\"ls\"}"},
+        {"path": "usage.input_tokens", "equals": 100},
+        {"path": "usage.output_tokens", "equals": 20},
+        {"path": "usage.total_tokens", "equals": 120},
+        {"path": "usage.input_tokens_details.cached_tokens", "equals": 40},
+        {"path": "usage.output_tokens_details.reasoning_tokens", "equals": 5},
+        {"path": "usage.cost", "equals": "0.001"}
+      ]
+    }
+  ],
+  "stream_cases": [
+    {
+      "name": "messages_stream_reasoning_text_tools_usage",
+      "api": "messages",
+      "chunk_size": 1,
+      "stream": "data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Let me think\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Привет\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"chatcmpl-tool-abc\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":2},\"completion_tokens_details\":{\"reasoning_tokens\":1},\"cost\":\"0.003\",\"future_counter\":7}}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\ndata: [DONE]\n\n",
+      "expect_contains": [
+        "event: message_start",
+        "\"id\":\"msg_fixture\"",
+        "\"type\":\"thinking_delta\"",
+        "\"text\":\"Привет\"",
+        "\"content_block\":{\"id\":\"toolu_abc\"",
+        "\"partial_json\":\"}\"",
+        "\"stop_reason\":\"tool_use\"",
+        "\"cache_read_input_tokens\":4",
+        "\"cache_creation_input_tokens\":2",
+        "\"cost\":\"0.003\"",
+        "\"future_counter\":7",
+        "\"error\":{\"message\":\"boom\"}",
+        "message_stop"
+      ],
+      "expect_not_contains": ["[DONE]"]
+    },
+    {
+      "name": "responses_stream_reasoning_text_tools_usage",
+      "api": "responses",
+      "chunk_size": 1,
+      "stream": "data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Let me think\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Ответ\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"chatcmpl-tool-abc\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":2,\"future_input\":5},\"completion_tokens_details\":{\"reasoning_tokens\":1,\"future_output\":6},\"cost\":\"0.003\",\"future_counter\":7}}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\ndata: [DONE]\n\n",
+      "expect_contains": [
+        "event: response.created",
+        "event: response.in_progress",
+        "event: response.reasoning_summary_part.added",
+        "\"delta\":\"Ответ\"",
+        "\"call_id\":\"call_abc\"",
+        "event: response.function_call_arguments.done",
+        "\"type\":\"message\"",
+        "event: response.completed",
+        "\"model\":\"fixture-model\"",
+        "\"cached_tokens\":4",
+        "\"cache_write_tokens\":2",
+        "\"future_input\":5",
+        "\"reasoning_tokens\":1",
+        "\"future_output\":6",
+        "\"cost\":\"0.003\"",
+        "\"future_counter\":7",
+        "\"error\":{\"message\":\"boom\"}"
+      ],
+      "expect_not_contains": ["[DONE]"]
+    }
+  ]
+}

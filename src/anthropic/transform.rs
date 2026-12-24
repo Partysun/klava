@@ -1,26 +1,12 @@
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::models::{anthropic, openai};
+use crate::protocol::{
+    ClientApi, NormalizeOptions, normalize_request, render_response_value,
+};
 use crate::utils::clean_schema;
-use crate::utils::{anthropic_to_openai_id, openai_to_anthropic_id, openai_to_tool_id};
 use serde_json::{Value, json};
 
-/// Transform Anthropic request to OpenAI format
-/// Map an Anthropic `tool_choice` onto the OpenAI Chat Completions shape.
-/// Anthropic's `any` is OpenAI's `required`; a named tool nests under
-/// `function`. Returns `None` for unrecognized values.
-fn anthropic_tool_choice_to_openai(tool_choice: &Value) -> Option<Value> {
-    match tool_choice.get("type").and_then(Value::as_str) {
-        Some("auto") => Some(json!("auto")),
-        Some("any") => Some(json!("required")),
-        Some("none") => Some(json!("none")),
-        Some("tool") => tool_choice
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|name| json!({ "type": "function", "function": { "name": name } })),
-        _ => None,
-    }
-}
-
+/// Test-only golden-parity wrapper over the Value-based Messages adapters.
 pub fn anthropic_to_openai(
     req: anthropic::AnthropicRequest,
     reasoning_model: Option<String>,
@@ -29,177 +15,37 @@ pub fn anthropic_to_openai(
     anthropic_to_openai_with_options(req, reasoning_model, completion_model, false)
 }
 
-/// Same conversion, optionally forwarding Anthropic `cache_control` hints into
-/// Chat Completions content parts for providers/gateways that understand them.
 pub fn anthropic_to_openai_with_options(
     req: anthropic::AnthropicRequest,
     reasoning_model: Option<String>,
     completion_model: Option<String>,
     forward_cache_control: bool,
 ) -> Result<openai::OpenAIRequest> {
-    // Thinking is requested when `thinking.type` is `enabled` or the newer
-    // `adaptive`. `disabled` (and an absent block) mean no thinking.
     let has_thinking = req
         .extra
         .get("thinking")
-        .and_then(|v| v.as_object())
-        .and_then(|o| o.get("type").and_then(|t| t.as_str()))
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
         .is_some_and(|t| matches!(t, "enabled" | "adaptive"));
-
-    // Use provided model or fall back to the model from the request
-    let model = if has_thinking {
-        reasoning_model
-            .clone()
-            .or_else(|| Some(req.model.clone()))
-            .unwrap_or_else(|| req.model.clone())
-    } else {
-        completion_model
-            .clone()
-            .or_else(|| Some(req.model.clone()))
-            .unwrap_or_else(|| req.model.clone())
-    };
-
-    // Convert messages
-    let mut openai_messages = Vec::new();
-
-    // Add system message if present
-    if let Some(system) = req.system {
-        match system {
-            anthropic::SystemPrompt::Single(text) => {
-                openai_messages.push(openai::Message {
-                    role: "system".to_string(),
-                    content: Some(openai::MessageContent::Text(text)),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                    extra: Default::default(),
-                });
-            }
-            anthropic::SystemPrompt::Multiple(messages) => {
-                for msg in messages {
-                    let content = match (forward_cache_control, msg.cache_control) {
-                        (true, Some(cache_control)) => {
-                            openai::MessageContent::Parts(vec![openai::ContentPart::Other(json!({
-                                "type": "text",
-                                "text": msg.text,
-                                "cache_control": cache_control,
-                            }))])
-                        }
-                        _ => openai::MessageContent::Text(msg.text),
-                    };
-                    openai_messages.push(openai::Message {
-                        role: "system".to_string(),
-                        content: Some(content),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        name: None,
-                        extra: Default::default(),
-                    });
-                }
-            }
+    let value = serde_json::to_value(&req)?;
+    let mut out = normalize_request(
+        ClientApi::Messages,
+        &value,
+        &NormalizeOptions {
+            cache_control: forward_cache_control,
+        },
+    )?;
+    if has_thinking {
+        if let Some(model) = reasoning_model {
+            out.model = model;
         }
+    } else if let Some(model) = completion_model {
+        out.model = model;
     }
-
-    // Convert user/assistant messages
-    for msg in req.messages {
-        let converted = convert_message_with_options(msg, forward_cache_control)?;
-        openai_messages.extend(converted);
-    }
-
-    // Convert tools. Client ("function") tools carry an `input_schema` and
-    // become OpenAI functions. Anthropic *server* tools identify themselves by
-    // `type`: the native `web_search_*` tool is handled by the local search
-    // path when available (and ignored otherwise); any other server tool
-    // (computer, bash, text editor, ...) has no Chat Completions equivalent and
-    // fails explicitly instead of being silently dropped.
-    let tools = match req.tools {
-        None => None,
-        Some(tools) => {
-            let mut converted = Vec::new();
-            for t in tools {
-                match t.tool_type.as_deref() {
-                    Some("BatchTool") => {}
-                    Some(kind) if kind.starts_with("web_search") => {}
-                    Some(kind) => {
-                        return Err(Error::Transform(format!(
-                            "unsupported_feature: Anthropic server tool '{}' ({kind}) cannot be \
-                             proxied over Chat Completions; use a model entry with \
-                             protocol = \"messages\" or remove the server tool",
-                            t.name
-                        )));
-                    }
-                    None => {
-                        if !t.input_schema.is_null() {
-                            converted.push(openai::Tool {
-                                tool_type: "function".to_string(),
-                                function: openai::Function {
-                                    name: t.name,
-                                    description: t.description,
-                                    parameters: clean_schema(t.input_schema),
-                                },
-                            });
-                        }
-                    }
-                }
-            }
-            if converted.is_empty() {
-                None
-            } else {
-                Some(converted)
-            }
-        }
-    };
-
-    // Anthropic `tool_choice` -> OpenAI `tool_choice`.
-    let tool_choice = req
-        .extra
-        .get("tool_choice")
-        .and_then(anthropic_tool_choice_to_openai);
-
-    let mut extra = serde_json::Map::new();
-    // `disable_parallel_tool_use` (a sibling of `tool_choice`) maps to OpenAI's
-    // top-level `parallel_tool_calls`.
-    if req
-        .extra
-        .get("tool_choice")
-        .and_then(|tc| tc.get("disable_parallel_tool_use"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        extra.insert("parallel_tool_calls".to_string(), Value::Bool(false));
-    }
-    // Anthropic `metadata` (e.g. `{"user_id": "..."}`) passes through unchanged.
-    if let Some(metadata) = req.metadata {
-        extra.insert("metadata".to_string(), metadata);
-    }
-    // `service_tier` has the same Chat Completions spelling when present.
-    if let Some(value) = req.extra.get("service_tier").filter(|v| v.is_string()) {
-        extra.insert("service_tier".to_string(), value.clone());
-    }
-    // `top_k` is not part of OpenAI's strict schema, but OpenAI-compatible
-    // providers (OpenRouter, vLLM, Ollama, ...) use the same top-level name;
-    // preserve the Anthropic knob instead of dropping it on fallback.
-    if let Some(top_k) = req.top_k {
-        extra.insert("top_k".to_string(), json!(top_k));
-    }
-
-    Ok(openai::OpenAIRequest {
-        model,
-        messages: openai_messages,
-        max_tokens: Some(req.max_tokens),
-        temperature: req.temperature,
-        top_p: req.top_p,
-        stop: req.stop_sequences,
-        stream: req.stream,
-        tools,
-        tool_choice,
-        reasoning_effort: None,
-        extra: Value::Object(extra),
-    })
+    Ok(out)
 }
 
-/// Convert a single Anthropic message to one or more OpenAI messages
-#[cfg(test)]
 fn convert_message(msg: anthropic::Message) -> Result<Vec<openai::Message>> {
     convert_message_with_options(msg, false)
 }
@@ -208,351 +54,28 @@ fn convert_message_with_options(
     msg: anthropic::Message,
     forward_cache_control: bool,
 ) -> Result<Vec<openai::Message>> {
-    let mut result = Vec::new();
-
-    match msg.content {
-        anthropic::MessageContent::Text(text) => {
-            result.push(openai::Message {
-                role: msg.role,
-                content: Some(openai::MessageContent::Text(text)),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                extra: Default::default(),
-            });
-        }
-        anthropic::MessageContent::Blocks(blocks) => {
-            let mut current_content_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-
-            for block in blocks {
-                match block {
-                    anthropic::ContentBlock::Text { text, cache_control } => {
-                        if forward_cache_control
-                            && let Some(cache_control) = cache_control
-                        {
-                            current_content_parts.push(openai::ContentPart::Other(json!({
-                                "type": "text",
-                                "text": text,
-                                "cache_control": cache_control,
-                            })));
-                        } else {
-                            current_content_parts.push(openai::ContentPart::Text { text });
-                        }
-                    }
-                    anthropic::ContentBlock::Image { source } => {
-                        let url = match source.source_type.as_str() {
-                            "url" => source.url.unwrap_or_default(),
-                            "base64" => format!(
-                                "data:{};base64,{}",
-                                source.media_type.unwrap_or_default(),
-                                source.data.unwrap_or_default()
-                            ),
-                            _ => String::new(),
-                        };
-                        if !url.is_empty() {
-                            current_content_parts.push(openai::ContentPart::ImageUrl {
-                                image_url: openai::ImageUrl { url },
-                            });
-                        }
-                    }
-                    anthropic::ContentBlock::ToolUse { id, name, input } => {
-                        tool_calls.push(openai::ToolCall {
-                            id: anthropic_to_openai_id(&id),
-                            call_type: "function".to_string(),
-                            function: openai::FunctionCall {
-                                name,
-                                arguments: serde_json::to_string(&input)
-                                    .map_err(Error::Serialization)?,
-                            },
-                        });
-                    }
-                    anthropic::ContentBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                        cache_control,
-                    } => {
-                        // Tool results become separate messages with role "tool".
-                        // String content is passed through as-is; structured
-                        // content is JSON-serialized.
-                        let mut text = match content {
-                            Value::String(s) => s,
-                            other => serde_json::to_string(&other).map_err(Error::Serialization)?,
-                        };
-
-                        // OpenAI tool messages have no error flag; litellm marks
-                        // failed tool executions by prefixing the content.
-                        if is_error == Some(true) && !text.is_empty() && !text.starts_with("Error:")
-                        {
-                            text = format!("Error: {}", text);
-                        }
-
-                        let content = if forward_cache_control
-                            && let Some(cache_control) = cache_control
-                        {
-                            openai::MessageContent::Parts(vec![openai::ContentPart::Other(
-                                json!({
-                                    "type": "text",
-                                    "text": text,
-                                    "cache_control": cache_control,
-                                }),
-                            )])
-                        } else {
-                            openai::MessageContent::Text(text)
-                        };
-
-                        result.push(openai::Message {
-                            role: "tool".to_string(),
-                            content: Some(content),
-                            tool_calls: None,
-                            tool_call_id: Some(anthropic_to_openai_id(&tool_use_id)),
-                            name: None,
-                            extra: Default::default(),
-                        });
-                    }
-                    anthropic::ContentBlock::Document {
-                        source,
-                        title,
-                        context,
-                    } => {
-                        let text = document_to_text(source, title.as_deref(), context.as_deref())?;
-                        current_content_parts.push(openai::ContentPart::Text { text });
-                    }
-                    anthropic::ContentBlock::Thinking { .. } => {
-                        // Skip thinking blocks in request
-                    }
-                    anthropic::ContentBlock::RedactedThinking { .. }
-                    | anthropic::ContentBlock::ServerToolUse {}
-                    | anthropic::ContentBlock::WebSearchToolResult {}
-                    | anthropic::ContentBlock::SearchResult {} => {
-                        // Native-only history blocks; the native messages
-                        // protocol forwards them untouched, translated Chat
-                        // requests cannot replay them.
-                    }
-                    anthropic::ContentBlock::Unknown => {
-                        return Err(Error::Transform(
-                            "unsupported_feature: unknown Anthropic content block type cannot be \
-                             proxied over Chat Completions; use a model entry with \
-                             protocol = \"messages\""
-                                .to_string(),
-                        ));
-                    }
-                }
-            }
-
-            // Add message with content and/or tool calls
-            if !current_content_parts.is_empty() || !tool_calls.is_empty() {
-                let content = if current_content_parts.is_empty() {
-                    None
-                } else if current_content_parts.len() == 1 {
-                    match &current_content_parts[0] {
-                        openai::ContentPart::Text { text } => {
-                            Some(openai::MessageContent::Text(text.clone()))
-                        }
-                        _ => Some(openai::MessageContent::Parts(current_content_parts)),
-                    }
-                } else {
-                    Some(openai::MessageContent::Parts(current_content_parts))
-                };
-
-                result.push(openai::Message {
-                    role: msg.role,
-                    content,
-                    tool_calls: if tool_calls.is_empty() {
-                        None
-                    } else {
-                        Some(tool_calls)
-                    },
-                    tool_call_id: None,
-                    name: None,
-                    extra: Default::default(),
-                });
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Convert an Anthropic document block into text for Chat Completions.
-///
-/// Plain-text documents (inline `text` sources, or base64 with a `text/*`
-/// media type) have an exact text equivalent. Binary/PDF, URL and file-id
-/// sources would need provider-specific file APIs; reject them explicitly
-/// instead of silently dropping the attachment.
-fn document_to_text(
-    source: anthropic::DocumentSource,
-    title: Option<&str>,
-    context: Option<&str>,
-) -> Result<String> {
-    let body = match source {
-        anthropic::DocumentSource::Text { data, .. } => data,
-        anthropic::DocumentSource::Base64 { media_type, data } => {
-            if !media_type.to_ascii_lowercase().starts_with("text/") {
-                return Err(Error::Transform(format!(
-                    "unsupported_feature: binary document blocks ({media_type}) cannot be proxied \
-                     over Chat Completions; extract the text or use a provider with document support"
-                )));
-            }
-            use base64::Engine as _;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(data.as_bytes())
-                .map_err(|e| Error::Transform(format!("invalid base64 document: {e}")))?;
-            String::from_utf8(bytes).map_err(|_| {
-                Error::Transform("unsupported_feature: document is not valid UTF-8 text".to_string())
-            })?
-        }
-        anthropic::DocumentSource::Url { url } => {
-            return Err(Error::Transform(format!(
-                "unsupported_feature: URL document sources ({url}) cannot be proxied over Chat \
-                 Completions; include the document text directly"
-            )));
-        }
-        anthropic::DocumentSource::File { file_id } => {
-            return Err(Error::Transform(format!(
-                "unsupported_feature: file document sources ({file_id}) cannot be proxied over Chat \
-                 Completions; include the document text directly"
-            )));
-        }
-        anthropic::DocumentSource::Unknown => {
-            return Err(Error::Transform(
-                "unsupported_feature: unknown Anthropic document source type".to_string(),
-            ));
-        }
-    };
-    let mut text = String::new();
-    if let Some(title) = title.filter(|t| !t.is_empty()) {
-        text.push_str(&format!("Document: {title}\n"));
-    }
-    if let Some(context) = context.filter(|c| !c.is_empty()) {
-        text.push_str(&format!("Context: {context}\n"));
-    }
-    text.push_str(&body);
-    Ok(text)
-}
-
-/// Transform OpenAI response to Anthropic format
-pub fn openai_to_anthropic(resp: openai::OpenAIResponse) -> Result<anthropic::AnthropicResponse> {
-    let choice = resp
-        .choices
-        .first()
-        .ok_or_else(|| Error::Transform("No choices in response".to_string()))?;
-
-    let mut content = Vec::new();
-
-    // Add reasoning content first — Anthropic requires thinking blocks to
-    // precede text/tool_use blocks. Qwen/GLM/DeepSeek return chain-of-thought
-    // as `reasoning_content` on the assistant message (non-streaming only).
-    if let Some(reasoning) = &choice.message.reasoning_content
-        && !reasoning.is_empty()
-    {
-        content.push(anthropic::ResponseContent::Thinking {
-            content_type: "thinking".to_string(),
-            thinking: reasoning.clone(),
-        });
-    }
-
-    // Add text content if present
-    if let Some(text) = &choice.message.content
-        && !text.is_empty()
-    {
-        content.push(anthropic::ResponseContent::Text {
-            content_type: "text".to_string(),
-            text: text.clone(),
-        });
-    }
-
-    // Add tool calls if present
-    if let Some(tool_calls) = &choice.message.tool_calls {
-        for tool_call in tool_calls {
-            let input: Value =
-                serde_json::from_str(&tool_call.function.arguments).unwrap_or_else(|_| json!({}));
-
-            content.push(anthropic::ResponseContent::ToolUse {
-                content_type: "tool_use".to_string(),
-                id: openai_to_tool_id(&tool_call.id),
-                name: tool_call.function.name.clone(),
-                input,
-            });
-        }
-    }
-
-    // Guarantee at least one content block — Anthropic rejects an empty
-    // `content` array on successful responses, and a length-truncated
-    // response from a no-text model can otherwise produce [].
-    if content.is_empty() {
-        content.push(anthropic::ResponseContent::Text {
-            content_type: "text".to_string(),
-            text: String::new(),
-        });
-    }
-
-    // Map OpenAI finish_reason onto Anthropic stop_reason. OpenAI can
-    // legitimately omit finish_reason on a successful response; Anthropic
-    // treats stop_reason as required, so default to `end_turn`.
-    let stop_reason = Some(String::from(
-        choice
-            .finish_reason
-            .as_deref()
-            .map(map_finish_reason_to_stop_reason)
-            .unwrap_or("end_turn"),
-    ));
-
-    // Safety refusals arrive as a normal 200 with `stop_reason: "refusal"` and
-    // a `stop_details` object. OpenAI expresses the same as
-    // `finish_reason: "content_filter"`; the policy category is
-    // provider-specific and unknown here, so its fields are null (a valid,
-    // documented value).
-    let stop_details = (stop_reason.as_deref() == Some("refusal"))
-        .then(|| json!({ "type": "refusal", "category": Value::Null, "explanation": Value::Null }));
-
-    Ok(anthropic::AnthropicResponse {
-        id: openai_to_anthropic_id(&resp.id),
-        response_type: "message".to_string(),
-        role: "assistant".to_string(),
-        content,
-        model: resp.model,
-        stop_reason,
-        stop_sequence: None,
-        stop_details,
-        usage: anthropic::Usage {
-            input_tokens: resp.usage.prompt_tokens,
-            output_tokens: resp.usage.completion_tokens,
-            input_tokens_details: resp.usage.prompt_tokens_details.as_ref().map(|d| {
-                let cache_write = d
-                    .extra
-                    .get("cache_write_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                json!({
-                    "cache_read_input_tokens": d.cached_tokens,
-                    "cache_creation_input_tokens": cache_write,
-                })
-            }),
-            output_tokens_details: resp.usage.completion_tokens_details.as_ref().map(|d| {
-                json!({
-                    "thinking_tokens": d.reasoning_tokens,
-                })
-            }),
-            extra: resp.usage.extra,
+    let message = serde_json::to_value(&msg)?;
+    let request = json!({
+        "model": "test",
+        "max_tokens": 1,
+        "messages": [message],
+    });
+    let out = normalize_request(
+        ClientApi::Messages,
+        &request,
+        &NormalizeOptions {
+            cache_control: forward_cache_control,
         },
-    })
+    )?;
+    Ok(out.messages)
 }
 
-/// Map an OpenAI `finish_reason` string to an Anthropic `stop_reason` string.
-fn map_finish_reason_to_stop_reason(reason: &str) -> &'static str {
-    match reason {
-        "tool_calls" => "tool_use",
-        "stop" => "end_turn",
-        "length" => "max_tokens",
-        // OpenAI filters unsafe content; Anthropic reports this as a refusal.
-        "content_filter" => "refusal",
-        _ => "end_turn",
-    }
+pub fn openai_to_anthropic(resp: openai::OpenAIResponse) -> Result<anthropic::AnthropicResponse> {
+    let response = serde_json::to_value(&resp)?;
+    let value = render_response_value(ClientApi::Messages, &response, None)?;
+    Ok(serde_json::from_value(value)?)
 }
 
-/// Map OpenAI finish reason to Anthropic stop reason
 pub fn map_stop_reason(finish_reason: Option<&str>) -> Option<String> {
     finish_reason.map(|r| {
         match r {
